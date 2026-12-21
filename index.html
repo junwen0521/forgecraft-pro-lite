@@ -1,0 +1,1000 @@
+[... earlier output omitted: 226 lines, 12527 characters dropped from the start ...]
+const ingKey = ing => ing.tag ? 'tag:' + ing.tag : (ing.itemId || '');
+function normalizeDb(db) {
+  db = db || {};
+  const d = {
+    schemaVersion: db.schemaVersion == null ? 1 : db.schemaVersion | 0,
+    databaseId: db.databaseId || '', displayName: db.displayName || '',
+    salvageFallbackPercent: db.salvageFallbackPercent == null ? 0.5 : +db.salvageFallbackPercent,
+    salvageMinimumOne: db.salvageMinimumOne == null ? true : !!db.salvageMinimumOne,
+    preferredItems: (db.preferredItems || []).map(String),
+    items: (db.items || []).filter(Boolean).map(i => ({ itemId: i.itemId || '', displayName: i.displayName || '', category: i.category || '', baseValue: (i.baseValue | 0), stackLimit: (i.stackLimit | 0), tags: (i.tags || []).map(String), salvageYields: (i.salvageYields || []).filter(Boolean).map(a => ({ itemId: a.itemId || '', quantity: a.quantity == null ? 1 : a.quantity | 0 })) })),
+    stations: (db.stations || []).filter(Boolean).map(s => ({ stationId: s.stationId || '', displayName: s.displayName || '', maxTier: s.maxTier == null ? 1 : s.maxTier | 0 })),
+    blueprints: (db.blueprints || []).filter(Boolean).map(b => ({ blueprintId: b.blueprintId || '', displayName: b.displayName || '', unlockedByDefault: !!b.unlockedByDefault, prerequisiteBlueprintIds: (b.prerequisiteBlueprintIds || []).map(String) })),
+    recipes: (db.recipes || []).filter(Boolean).map(r => ({
+      recipeId: r.recipeId || '', displayName: r.displayName || '', stationId: r.stationId || '', minStationTier: r.minStationTier == null ? 1 : r.minStationTier | 0,
+      blueprintId: r.blueprintId || '', durationSeconds: +(r.durationSeconds || 0), consumptionOrder: orderFromAny(r.consumptionOrder),
+      ingredients: (r.ingredients || []).filter(Boolean).map(g => { let itemId = g.itemId || '', tag = g.tag || ''; if (!tag && (itemId.startsWith('tag:') || itemId.startsWith('any:'))) { tag = itemId.substring(4); itemId = ''; } return { itemId, tag, quantity: g.quantity == null ? 1 : g.quantity | 0 }; }),
+      catalysts: (r.catalysts || []).filter(Boolean).map(a => ({ itemId: a.itemId || '', quantity: a.quantity == null ? 1 : a.quantity | 0 })),
+      outputs: (r.outputs || []).filter(Boolean).map(o => ({ itemId: o.itemId || '', quantity: o.quantity == null ? 1 : o.quantity | 0, isByproduct: !!o.isByproduct }))
+    }))
+  };
+  return d;
+}
+const findItem = (db, id) => id == null ? null : db.items.find(i => i.itemId === id) || null;
+const findRecipe = (db, id) => id == null ? null : db.recipes.find(r => r.recipeId === id) || null;
+const findStation = (db, id) => id == null ? null : db.stations.find(s => s.stationId === id) || null;
+const findBlueprint = (db, id) => id == null ? null : db.blueprints.find(b => b.blueprintId === id) || null;
+function itemsWithTag(db, tag) {
+  const l = [];
+  if (!tag) return l;
+  for (const it of db.items) if (it.itemId && it.tags.includes(tag) && !l.includes(it.itemId)) l.push(it.itemId);
+  l.sort(ORD); return l;
+}
+function addAmount(list, id, q) { if (q === 0) return; const f = list.find(a => a.itemId === id); if (f) f.quantity += q; else list.push({ itemId: id, quantity: q }); }
+function addMat(list, key, q) { if (q === 0) return; const f = list.find(a => a.key === key); if (f) f.quantity += q; else list.push({ key, quantity: q }); }
+const sortById = l => l.sort((a, b) => ORD(a.itemId, b.itemId));
+
+// ---------------------------------------------------------------- stockpile
+class Stockpile {
+  constructor(db) { this.counts = new Map(); this.limits = new Map(); if (db) for (const it of db.items) if (it.itemId && it.stackLimit > 0) this.limits.set(it.itemId, it.stackLimit); }
+  getCount(id) { return id != null && this.counts.has(id) ? this.counts.get(id) : 0; }
+  add(id, n) { if (!id || n <= 0) return 0; const cur = this.getCount(id); let a = n; if (this.limits.has(id) && cur + a > this.limits.get(id)) a = Math.max(0, this.limits.get(id) - cur); if (a > 0) this.counts.set(id, cur + a); return a; }
+  remove(id, n) { if (!id || n <= 0) return 0; const cur = this.getCount(id); const r = Math.min(cur, n); if (r <= 0) return 0; if (cur - r === 0) this.counts.delete(id); else this.counts.set(id, cur - r); return r; }
+  getAllItemIds() { const l = []; for (const [k, v] of this.counts) if (v > 0) l.push(k); l.sort(ORD); return l; }
+  setCount(id, n) { if (!id) return; if (n <= 0) this.counts.delete(id); else this.counts.set(id, n); }
+  setStackLimit(id, l) { if (!id) return; if (l <= 0) this.limits.delete(id); else this.limits.set(id, l); }
+  toSortedList() { return this.getAllItemIds().map(id => ({ itemId: id, quantity: this.getCount(id) })); }
+}
+
+// ---------------------------------------------------------------- engine
+const ST = { Ok: 'Ok', UnknownRecipe: 'UnknownRecipe', InvalidCount: 'InvalidCount', UnknownStation: 'UnknownStation', StationMismatch: 'StationMismatch', InsufficientStationTier: 'InsufficientStationTier', BlueprintLocked: 'BlueprintLocked', MissingCatalyst: 'MissingCatalyst', MissingIngredients: 'MissingIngredients' };
+
+class Engine {
+  constructor(db, stock) {
+    this.db = db; this.inv = stock || new Stockpile(db);
+    this.unlocked = new Set(); this.speeds = new Map(); this.jobs = [];
+    this.nextJobId = 1; this.seq = 0; this.paused = false;
+    this.stats = { craftsCompleted: 0, itemsCrafted: 0, jobsQueued: 0, jobsCancelled: 0, salvagesPerformed: 0, itemsSalvaged: 0 };
+    this.resetBlueprintsToDefault();
+  }
+  resetBlueprintsToDefault() { this.unlocked.clear(); for (const b of this.db.blueprints) if (b.unlockedByDefault && b.blueprintId) this.unlocked.add(b.blueprintId); }
+  areBlueprintPrerequisitesMet(id) { const b = findBlueprint(this.db, id); if (!b) return false; for (const p of b.prerequisiteBlueprintIds) if (p && !this.unlocked.has(p)) return false; return true; }
+  unlockBlueprint(id) { if (!id || !findBlueprint(this.db, id)) return false; if (!this.areBlueprintPrerequisitesMet(id)) return false; if (this.unlocked.has(id)) return false; this.unlocked.add(id); return true; }
+  lockBlueprint(id) { if (id == null) return false; const h = this.unlocked.has(id); this.unlocked.delete(id); return h; }
+  isBlueprintUnlocked(id) { return id != null && this.unlocked.has(id); }
+  getUnlockedBlueprints() { return [...this.unlocked].sort(ORD); }
+  setStationSpeed(id, m) { if (id == null) return; if (!isFinite(m) || m <= 0) m = 1; this.speeds.set(id, R6(m)); }
+  getStationSpeed(id) { return id != null && this.speeds.has(id) ? this.speeds.get(id) : 1; }
+  pause() { this.paused = true; } resume() { this.paused = false; }
+  findJob(id) { return this.jobs.find(j => j.jobId === id) || null; }
+  pauseJob(id) { const j = this.findJob(id); if (!j) return false; j.paused = true; return true; }
+  resumeJob(id) { const j = this.findJob(id); if (!j) return false; j.paused = false; return true; }
+  getQueue() { return this.jobs.map(clone).sort((a, b) => { const c = ORD(a.stationId || '', b.stationId || ''); return c !== 0 ? c : a.enqueueSeq - b.enqueueSeq; }); }
+  countOf(id) { return Math.max(0, this.inv.getCount(id)); }
+  candidates(req) { if (isTag(req)) return itemsWithTag(this.db, req.tag); return req.itemId ? [req.itemId] : []; }
+  orderCandidates(c, order, count) {
+    if (c.length <= 1) return;
+    const db = this.db;
+    if (order === 0) c.sort((a, b) => { const ia = findItem(db, a), ib = findItem(db, b); const d = (ia ? ia.baseValue : 0) - (ib ? ib.baseValue : 0); return d !== 0 ? d : ORD(a, b); });
+    else if (order === 2) { const pref = db.preferredItems; c.sort((a, b) => { let pa = pref.indexOf(a), pb = pref.indexOf(b); if (pa < 0) pa = Infinity; if (pb < 0) pb = Infinity; return pa !== pb ? pa - pb : ORD(a, b); }); }
+    else c.sort((a, b) => { const d = count(b) - count(a); return d !== 0 ? d : ORD(a, b); });
+  }
+  buildPlan(r, count, countOf) {
+    const plan = { ok: true, missing: [], consumed: [] };
+    const used = new Map();
+    const avail = id => countOf(id) - (used.get(id) || 0);
+    for (const req of r.ingredients) {
+      const need = Math.min(req.quantity * count, 2147483647);
+      const cands = this.candidates(req);
+      let total = 0; for (const c of cands) total += Math.max(0, avail(c));
+      if (total < need) { plan.ok = false; plan.missing.push({ key: ingKey(req), required: need, available: Math.min(total, 2147483647), missing: Math.min(need - total, 2147483647) }); }
+      let remaining = need;
+      while (remaining > 0) {
+        this.orderCandidates(cands, r.consumptionOrder, avail);
+        let pick = null; for (const c of cands) if (avail(c) > 0) { pick = c; break; }
+        if (pick == null) break;
+        let take;
+        if (r.consumptionOrder === 1 && cands.length > 1) take = 1; else take = Math.min(remaining, avail(pick));
+        used.set(pick, (used.get(pick) || 0) + take);
+        addAmount(plan.consumed, pick, take);
+        remaining -= take;
+      }
+    }
+    sortById(plan.consumed);
+    return plan;
+  }
+  canCraft(recipeId, count, stationId, stationTier) {
+    const res = { canCraft: false, status: 'Ok', recipeId: recipeId || '', count, stationId: stationId || '', stationTier, requiredStationId: '', requiredStationTier: 0, stationMismatch: false, insufficientStationTier: false, blueprintLocked: false, blueprintId: '', missingCatalysts: [], missingIngredients: [], maxCraftable: 0, plannedConsumption: [], message: '' };
+    const r = findRecipe(this.db, recipeId);
+    if (!r) { res.status = ST.UnknownRecipe; res.message = "Unknown recipe '" + recipeId + "'."; return res; }
+    res.requiredStationId = r.stationId; res.requiredStationTier = r.minStationTier; res.blueprintId = r.blueprintId;
+    if (count <= 0) { res.status = ST.InvalidCount; res.message = 'Count must be positive.'; return res; }
+    if (stationId && this.db.stations.length > 0 && !findStation(this.db, stationId)) { res.status = ST.UnknownStation; res.message = "Unknown station '" + stationId + "'."; return res; }
+    if (r.stationId && r.stationId !== (stationId || '')) res.stationMismatch = true;
+    if (stationTier < r.minStationTier) res.insufficientStationTier = true;
+    if (r.blueprintId && !this.unlocked.has(r.blueprintId)) res.blueprintLocked = true;
+    for (const c of r.catalysts) {
+      if (!c.itemId) continue;
+      const req = Math.max(0, c.quantity); const have = this.countOf(c.itemId);
+      if (have < req) res.missingCatalysts.push({ itemId: c.itemId, required: req, available: have });
+    }
+    const plan = this.buildPlan(r, count, id => this.countOf(id));
+    res.missingIngredients.push(...plan.missing);
+    if (plan.ok) res.plannedConsumption.push(...plan.consumed);
+    if (res.stationMismatch) res.status = ST.StationMismatch;
+    else if (res.insufficientStationTier) res.status = ST.InsufficientStationTier;
+    else if (res.blueprintLocked) res.status = ST.BlueprintLocked;
+    else if (res.missingCatalysts.length) res.status = ST.MissingCatalyst;
+    else if (res.missingIngredients.length) res.status = ST.MissingIngredients;
+    else res.status = ST.Ok;
+    res.canCraft = res.status === 'Ok';
+    const constraintsOk = !res.stationMismatch && !res.insufficientStationTier && !res.blueprintLocked;
+    res.maxCraftable = constraintsOk ? this.computeMaxCraftable(r) : 0;
+    if (res.missingCatalysts.length) res.maxCraftable = 0;
+    res.message = res.canCraft ? 'Craftable.' : res.status;
+    return res;
+  }
+  computeMaxCraftable(r) {
+    let hasIngredients = false;
+    for (const req of r.ingredients) if (req && req.quantity > 0) hasIngredients = true;
+    if (!hasIngredients) return 2147483647; // UnlimitedCraftable
+    let bound = 0;
+    for (const req of r.ingredients) for (const c of this.candidates(req)) bound += this.countOf(c);
+    let hi = Math.min(bound, 1000000), lo = 1;
+    if (!this.buildPlan(r, 1, id => this.countOf(id)).ok) return 0;
+    while (lo < hi) { const mid = lo + Math.floor((hi - lo + 1) / 2); if (this.buildPlan(r, mid, id => this.countOf(id)).ok) lo = mid; else hi = mid - 1; }
+    return lo;
+  }
+  getMaxCraftable(recipeId, stationId, tier) { return this.canCraft(recipeId, 1, stationId, tier).maxCraftable; }
+  outputsFor(r, count) { const l = []; for (const o of r.outputs) if (o.itemId && o.quantity > 0) addAmount(l, o.itemId, o.quantity * count); sortById(l); return l; }
+  applyConsumeAndProduce(consume, produce) {
+    const before = new Map();
+    for (const c of consume) if (!before.has(c.itemId)) before.set(c.itemId, this.inv.getCount(c.itemId));
+    for (const p of produce) if (!before.has(p.itemId)) before.set(p.itemId, this.inv.getCount(p.itemId));
+    const restore = () => { for (const [k, v] of before) { const cur = this.inv.getCount(k); if (cur > v) this.inv.remove(k, cur - v); else if (cur < v) this.inv.add(k, v - cur); } };
+    for (const c of consume) { if (this.inv.remove(c.itemId, c.quantity) !== c.quantity) { restore(); return { ok: false, error: 'Inventory refused to remove ' + c.quantity + ' x ' + c.itemId + '.' }; } }
+    for (const p of produce) { if (this.inv.add(p.itemId, p.quantity) !== p.quantity) { restore(); return { ok: false, error: 'Inventory could not hold ' + p.quantity + ' x ' + p.itemId + ' (stack limit or capacity).' }; } }
+    return { ok: true, error: '' };
+  }
+  craftInstant(recipeId, count, stationId, tier) {
+    const check = this.canCraft(recipeId, count, stationId, tier);
+    const result = { success: false, check, consumed: [], produced: [], message: '' };
+    if (!check.canCraft) { result.message = check.message; return result; }
+    const r = findRecipe(this.db, recipeId);
+    const produced = this.outputsFor(r, count);
+    const a = this.applyConsumeAndProduce(check.plannedConsumption, produced);
+    if (!a.ok) { result.message = a.error; return result; }
+    result.success = true; result.consumed.push(...check.plannedConsumption); result.produced.push(...produced);
+    this.stats.craftsCompleted += count; for (const p of produced) this.stats.itemsCrafted += p.quantity;
+    result.message = 'Crafted.'; return result;
+  }
+  stationJobs(st) { return this.jobs.filter(j => (j.stationId || '') === (st || '')).sort((a, b) => a.enqueueSeq - b.enqueueSeq); }
+  enqueueCraft(recipeId, count, stationId, tier) {
+    const check = this.canCraft(recipeId, count, stationId, tier);
+    const res = { success: false, check, job: null, completedImmediately: false, produced: [], message: '' };
+    if (!check.canCraft) { res.message = check.message; return res; }
+    const r = findRecipe(this.db, recipeId);
+    if (!(r.durationSeconds > 0)) {
+      const cr = this.craftInstant(recipeId, count, stationId, tier);
+      res.success = cr.success; res.completedImmediately = cr.success; res.produced.push(...cr.produced); res.message = cr.message; return res;
+    }
+    if (!stationId) { check.canCraft = false; check.status = ST.UnknownStation; check.message = 'Timed recipes need a station ID.'; res.message = check.message; return res; }
+    const a = this.applyConsumeAndProduce(check.plannedConsumption, []);
+    if (!a.ok) { res.message = a.error; return res; }
+    const total = R6(r.durationSeconds * count);
+    const job = { jobId: this.nextJobId++, recipeId: r.recipeId, count, stationId, stationTier: tier, totalSeconds: total, remainingSeconds: total, paused: false, awaitingDelivery: false, state: 'Queued', enqueueSeq: this.seq++, reserved: check.plannedConsumption.map(c => ({ itemId: c.itemId, quantity: c.quantity })) };
+    this.jobs.push(job); this.stats.jobsQueued++;
+    res.success = true; res.job = clone(job); res.message = 'Queued.'; return res;
+  }
+  tryDeliver(job, tr) {
+    const r = findRecipe(this.db, job.recipeId);
+    const produced = r ? this.outputsFor(r, job.count) : [];
+    if (!this.applyConsumeAndProduce([], produced).ok) return false;
+    this.jobs.splice(this.jobs.indexOf(job), 1);
+    job.state = 'Completed';
+    job.awaitingDelivery = false;
+    for (const p of produced) { addAmount(tr.produced, p.itemId, p.quantity); this.stats.itemsCrafted += p.quantity; }
+    this.stats.craftsCompleted += job.count;
+    tr.completedJobIds.push(job.jobId);
+    return true;
+  }
+  tick(dt) {
+    const tr = { deltaSeconds: dt, completedJobIds: [], inventoryFullJobIds: [], produced: [] };
+    if (this.paused || !isFinite(dt)) return tr;
+    const stations = [];
+    for (const j of this.jobs) { const s = j.stationId || ''; if (!stations.includes(s)) stations.push(s); }
+    stations.sort(ORD);
+    const blocked = new Set();
+    for (const st of stations) {
+      const sj = this.stationJobs(st);
+      if (!sj.length || !sj[0].awaitingDelivery) continue;
+      if (sj[0].paused || !this.tryDeliver(sj[0], tr)) blocked.add(st);
+    }
+    if (dt <= 0) { sortById(tr.produced); return tr; }
+    for (const st of stations) {
+      if (blocked.has(st)) { for (const j of this.stationJobs(st)) if (j.awaitingDelivery && !tr.inventoryFullJobIds.includes(j.jobId)) tr.inventoryFullJobIds.push(j.jobId); continue; }
+      const speed = this.getStationSpeed(st);
+      let budget = R6(dt * speed);
+      for (const job of this.stationJobs(st)) {
+        if (budget <= 0) break;
+        if (job.paused) break;
+        if (job.awaitingDelivery) { if (!tr.inventoryFullJobIds.includes(job.jobId)) tr.inventoryFullJobIds.push(job.jobId); break; }
+        if (job.remainingSeconds <= budget) {
+          const used = job.remainingSeconds;
+          job.remainingSeconds = 0;
+          if (!this.tryDeliver(job, tr)) { job.awaitingDelivery = true; tr.inventoryFullJobIds.push(job.jobId); break; }
+          budget = R6(budget - used);
+        } else { job.remainingSeconds = R6(job.remainingSeconds - budget); budget = 0; }
+      }
+    }
+    sortById(tr.produced);
+    return tr;
+  }
+  cancelQueuedJob(jobId, ratio) {
+    const res = { success: false, inventoryFull: false, jobId, refundRatio: 0, refunded: [], message: '' };
+    const job = this.findJob(jobId);
+    if (!job) { res.message = 'No queued job with ID ' + jobId + '.'; return res; }
+    if (!isFinite(ratio)) ratio = 0;
+    ratio = Math.max(0, Math.min(1, ratio));
+    res.refundRatio = ratio;
+    const refund = [];
+    for (const rv of job.reserved) { const q = Math.floor(rv.quantity * ratio + EPS); if (q > 0) refund.push({ itemId: rv.itemId, quantity: q }); }
+    sortById(refund);
+    const a = this.applyConsumeAndProduce([], refund);
+    if (!a.ok) { res.inventoryFull = true; res.message = 'Cancel refused: ' + a.error + ' The job stays queued.'; return res; }
+    this.jobs.splice(this.jobs.indexOf(job), 1); job.state = 'Cancelled';
+    this.stats.jobsCancelled++;
+    res.success = true; res.refunded = refund; res.message = 'Cancelled.'; return res;
+  }
+  findSalvageRecipe(itemId) {
+    let best = null;
+    for (const r of this.db.recipes) {
+      if (!r.outputs.some(o => !o.isByproduct && o.itemId === itemId)) continue;
+      if (best == null || ORD(r.recipeId, best.recipeId) < 0) best = r;
+    }
+    return best;
+  }
+  floorYield(raw) { if (raw <= 0) return 0; let q = Math.floor(raw + EPS); if (q === 0 && this.db.salvageMinimumOne) q = 1; return q; }
+  previewSalvage(itemId, count, eff) {
+    const res = { success: false, status: 'Ok', itemId: itemId || '', count, efficiency: eff, source: 'none', sourceRecipeId: '', yields: [], message: '' };
+    const item = findItem(this.db, itemId);
+    if (!item) { res.status = 'UnknownItem'; res.message = 'Unknown item.'; return res; }
+    if (count <= 0) { res.status = 'InvalidCount'; res.message = 'Count must be positive.'; return res; }
+    if (!isFinite(eff) || eff < 0) { res.status = 'InvalidEfficiency'; res.message = 'Efficiency must be >= 0.'; return res; }
+    const yields = [];
+    if (item.salvageYields.length > 0) {
+      res.source = 'table';
+      for (const y of item.salvageYields) { if (!y.itemId || y.quantity <= 0) continue; const q = this.floorYield(y.quantity * count * eff); if (q > 0) addAmount(yields, y.itemId, q); }
+    } else {
+      const r = this.findSalvageRecipe(itemId);
+      if (r) {
+        res.source = 'recipe'; res.sourceRecipeId = r.recipeId;
+        let outQty = 0; for (const o of r.outputs) if (!o.isByproduct && o.itemId === itemId) outQty += o.quantity;
+        if (outQty <= 0) outQty = 1;
+        for (const ing of r.ingredients) {
+          if (ing.quantity <= 0) continue;
+          const q = this.floorYield(ing.quantity * count / outQty * this.db.salvageFallbackPercent * eff);
+          if (q <= 0) continue;
+          if (!isTag(ing)) { addAmount(yields, ing.itemId, q); continue; }
+          const cands = itemsWithTag(this.db, ing.tag);
+          if (!cands.length) continue;
+          this.orderCandidates(cands, r.consumptionOrder, () => 0);
+          addAmount(yields, cands[0], q);
+        }
+      }
+    }
+    sortById(yields); res.yields = yields;
+    if (!yields.length) { res.status = 'NoYield'; res.message = 'Item has no salvage yield.'; return res; }
+    res.success = true; res.message = 'Salvageable.'; return res;
+  }
+  salvage(itemId, count, eff) {
+    const res = this.previewSalvage(itemId, count, eff);
+    if (!res.success) return res;
+    if (this.countOf(itemId) < count) { res.success = false; res.status = 'NotEnoughItems'; res.message = 'Not enough items to salvage.'; return res; }
+    const remove = [{ itemId, quantity: count }]; const add = [];
+    for (const y of res.yields) if (y.itemId !== itemId) add.push({ itemId: y.itemId, quantity: y.quantity });
+    for (const y of res.yields) if (y.itemId === itemId) remove[0].quantity -= y.quantity;
+    if (remove[0].quantity < 0) { add.push({ itemId, quantity: -remove[0].quantity }); remove.length = 0; }
+    else if (remove[0].quantity === 0) remove.length = 0;
+    const a = this.applyConsumeAndProduce(remove, add);
+    if (!a.ok) { res.success = false; res.message = a.error; return res; }
+    this.stats.salvagesPerformed++; this.stats.itemsSalvaged += count; res.message = 'Salvaged.'; return res;
+  }
+  getStockpile() { return this.inv.getAllItemIds().slice().sort(ORD).map(id => ({ itemId: id, quantity: this.inv.getCount(id) })).filter(a => a.quantity > 0); }
+  exportSnapshot() {
+    const s = { schemaVersion: 1, databaseId: this.db.databaseId, paused: this.paused, nextJobId: this.nextJobId, unlockedBlueprints: this.getUnlockedBlueprints(), stationSpeeds: [...this.speeds.keys()].sort(ORD).map(k => ({ stationId: k, multiplier: this.speeds.get(k) })), stockpile: this.getStockpile(), queue: this.getQueue(), stats: Object.assign({}, this.stats) };
+    return s;
+  }
+  importSnapshot(s) {
+    if (!s) return;
+    this.paused = !!s.paused; this.nextJobId = Math.max(1, s.nextJobId | 0);
+    this.unlocked.clear(); for (const b of s.unlockedBlueprints || []) if (b) this.unlocked.add(b);
+    this.speeds.clear(); for (const sp of s.stationSpeeds || []) if (sp && sp.stationId != null) this.speeds.set(sp.stationId, sp.multiplier);
+    for (const id of this.inv.getAllItemIds().slice()) { const c = this.inv.getCount(id); if (c > 0) this.inv.remove(id, c); }
+    for (const it of s.stockpile || []) if (it && it.quantity > 0) this.inv.add(it.itemId, it.quantity);
+    this.jobs = []; this.seq = 0;
+    const q = (s.queue || []).filter(Boolean).map(clone).sort((a, b) => a.enqueueSeq - b.enqueueSeq);
+    for (const j of q) { j.enqueueSeq = this.seq++; this.jobs.push(j); this.nextJobId = Math.max(this.nextJobId, j.jobId + 1); }
+    const st = s.stats || {};
+    for (const k of Object.keys(this.stats)) this.stats[k] = st[k] | 0;
+  }
+}
+function normalizeSnapshot(s) {
+  s = s || {};
+  return { schemaVersion: s.schemaVersion == null ? 1 : s.schemaVersion | 0, databaseId: s.databaseId || '', paused: !!s.paused, nextJobId: s.nextJobId == null ? 1 : s.nextJobId | 0,
+    unlockedBlueprints: (s.unlockedBlueprints || []).map(String),
+    stationSpeeds: (s.stationSpeeds || []).filter(Boolean).map(x => ({ stationId: x.stationId || '', multiplier: x.multiplier == null ? 1 : +x.multiplier })),
+    stockpile: (s.stockpile || []).filter(Boolean).map(a => ({ itemId: a.itemId || '', quantity: a.quantity == null ? 1 : a.quantity | 0 })),
+    queue: (s.queue || []).filter(Boolean).map(j => ({ jobId: j.jobId | 0, recipeId: j.recipeId || '', count: j.count == null ? 1 : j.count | 0, stationId: j.stationId || '', stationTier: j.stationTier == null ? 1 : j.stationTier | 0, totalSeconds: +(j.totalSeconds || 0), remainingSeconds: +(j.remainingSeconds || 0), paused: !!j.paused, awaitingDelivery: !!j.awaitingDelivery, state: 'Queued', enqueueSeq: j.enqueueSeq | 0, reserved: (j.reserved || []).filter(Boolean).map(a => ({ itemId: a.itemId || '', quantity: a.quantity == null ? 1 : a.quantity | 0 })) })),
+    stats: Object.assign({ craftsCompleted: 0, itemsCrafted: 0, jobsQueued: 0, jobsCancelled: 0, salvagesPerformed: 0, itemsSalvaged: 0 }, s.stats || {}) };
+}
+
+// ---------------------------------------------------------------- JSON serialize / parse
+function writeAmounts(w, list) {
+  const l = (list || []).filter(Boolean).slice().sort((a, b) => ORD(a.itemId || '', b.itemId || ''));
+  w.beginArray(); for (const a of l) { w.beginObject(); w.propString('itemId', a.itemId || ''); w.propInt('quantity', a.quantity); w.endObject(); } w.endArray();
+}
+function serializeDatabase(db, pretty) {
+  if (!db) return 'null';
+  const w = new W(pretty !== false);
+  w.beginObject();
+  w.propString('format', 'forgecraft-database'); w.propInt('schemaVersion', db.schemaVersion); w.propString('databaseId', db.databaseId); w.propString('displayName', db.displayName);
+  w.propDouble('salvageFallbackPercent', db.salvageFallbackPercent); w.propBool('salvageMinimumOne', db.salvageMinimumOne);
+  w.propName('preferredItems'); w.beginArray(); for (const p of db.preferredItems) w.valueString(p); w.endArray();
+  w.propName('items'); w.beginArray();
+  for (const it of db.items.slice().sort((a, b) => ORD(a.itemId, b.itemId))) {
+    w.beginObject(); w.propString('itemId', it.itemId); w.propString('displayName', it.displayName); w.propString('category', it.category); w.propInt('baseValue', it.baseValue); w.propInt('stackLimit', it.stackLimit);
+    w.propName('tags'); w.beginArray(); for (const t of it.tags.slice().sort(ORD)) w.valueString(t); w.endArray();
+    w.propName('salvageYields'); writeAmounts(w, it.salvageYields); w.endObject();
+  }
+  w.endArray();
+  w.propName('stations'); w.beginArray();
+  for (const s of db.stations.slice().sort((a, b) => ORD(a.stationId, b.stationId))) { w.beginObject(); w.propString('stationId', s.stationId); w.propString('displayName', s.displayName); w.propInt('maxTier', s.maxTier); w.endObject(); }
+  w.endArray();
+  w.propName('blueprints'); w.beginArray();
+  for (const b of db.blueprints.slice().sort((a, b) => ORD(a.blueprintId, b.blueprintId))) {
+    w.beginObject(); w.propString('blueprintId', b.blueprintId); w.propString('displayName', b.displayName); w.propBool('unlockedByDefault', b.unlockedByDefault);
+    w.propName('prerequisiteBlueprintIds'); w.beginArray(); for (const p of b.prerequisiteBlueprintIds.slice().sort(ORD)) w.valueString(p); w.endArray(); w.endObject();
+  }
+  w.endArray();
+  w.propName('recipes'); w.beginArray();
+  for (const r of db.recipes.slice().sort((a, b) => ORD(a.recipeId, b.recipeId))) {
+    w.beginObject(); w.propString('recipeId', r.recipeId); w.propString('displayName', r.displayName); w.propString('stationId', r.stationId); w.propInt('minStationTier', r.minStationTier);
+    w.propString('blueprintId', r.blueprintId); w.propDouble('durationSeconds', r.durationSeconds); w.propString('consumptionOrder', ORDER_NAMES[r.consumptionOrder]);
+    w.propName('ingredients'); w.beginArray();
+    for (const g of r.ingredients) { w.beginObject(); w.propString('itemId', g.tag ? '' : g.itemId); w.propString('tag', g.tag); w.propInt('quantity', g.quantity); w.endObject(); }
+    w.endArray();
+    w.propName('catalysts'); writeAmounts(w, r.catalysts);
+    w.propName('outputs'); w.beginArray();
+    for (const o of r.outputs) { w.beginObject(); w.propString('itemId', o.itemId); w.propInt('quantity', o.quantity); w.propBool('isByproduct', o.isByproduct); w.endObject(); }
+    w.endArray();
+    w.endObject();
+  }
+  w.endArray();
+  w.endObject();
+  return w.toString();
+}
+function serializeSnapshot(s, pretty) {
+  if (!s) return 'null';
+  const w = new W(pretty !== false);
+  w.beginObject();
+  w.propString('format', 'forgecraft-snapshot'); w.propInt('schemaVersion', s.schemaVersion); w.propString('databaseId', s.databaseId); w.propBool('paused', s.paused); w.propInt('nextJobId', s.nextJobId);
+  w.propName('unlockedBlueprints'); w.beginArray(); for (const b of s.unlockedBlueprints.slice().sort(ORD)) w.valueString(b); w.endArray();
+  w.propName('stationSpeeds'); w.beginArray();
+  for (const x of s.stationSpeeds.slice().sort((a, b) => ORD(a.stationId, b.stationId))) { w.beginObject(); w.propString('stationId', x.stationId); w.propDouble('multiplier', x.multiplier); w.endObject(); }
+  w.endArray();
+  w.propName('stockpile'); writeAmounts(w, s.stockpile);
+  const q = s.queue.slice().sort((a, b) => { const c = ORD(a.stationId, b.stationId); return c !== 0 ? c : a.enqueueSeq - b.enqueueSeq; });
+  w.propName('queue'); w.beginArray();
+  for (const j of q) {
+    w.beginObject(); w.propInt('jobId', j.jobId); w.propString('recipeId', j.recipeId); w.propInt('count', j.count); w.propString('stationId', j.stationId); w.propInt('stationTier', j.stationTier);
+    w.propDouble('totalSeconds', j.totalSeconds); w.propDouble('remainingSeconds', j.remainingSeconds); w.propBool('paused', j.paused); w.propBool('awaitingDelivery', j.awaitingDelivery); w.propInt('enqueueSeq', j.enqueueSeq);
+    w.propName('reserved'); writeAmounts(w, j.reserved); w.endObject();
+  }
+  w.endArray();
+  w.propName('stats'); w.beginObject();
+  for (const k of ['craftsCompleted', 'itemsCrafted', 'jobsQueued', 'jobsCancelled', 'salvagesPerformed', 'itemsSalvaged']) w.propInt(k, s.stats[k] | 0);
+  w.endObject();
+  w.endObject();
+  return w.toString();
+}
+
+// ---------------------------------------------------------------- graph
+class Graph {
+  constructor(db) { this.db = db; }
+  sourcesFor(req) { if (isTag(req)) return itemsWithTag(this.db, req.tag); return req.itemId ? [req.itemId] : []; }
+  producersOf(itemId) {
+    const l = this.db.recipes.filter(r => r.outputs.some(o => !o.isByproduct && o.quantity > 0 && o.itemId === itemId));
+    l.sort((a, b) => ORD(a.recipeId, b.recipeId)); return l;
+  }
+  isCraftable(id) { return this.producersOf(id).length > 0; }
+  allItemIds() { const ids = []; for (const i of this.db.items) if (i.itemId && !ids.includes(i.itemId)) ids.push(i.itemId); ids.sort(ORD); return ids; }
+  dependencies(itemId, universe) {
+    const deps = [];
+    for (const r of this.producersOf(itemId)) for (const ing of r.ingredients) for (const s of this.sourcesFor(ing)) if (universe.includes(s) && !deps.includes(s)) deps.push(s);
+    deps.sort(ORD); return deps;
+  }
+  detectCycles() {
+    const nodes = this.allItemIds();
+    const index = new Map(), low = new Map(), onStack = new Set(), stack = [], sccs = [];
+    let counter = 0;
+    const strong = v => {
+      index.set(v, counter); low.set(v, counter); counter++;
+      stack.push(v); onStack.add(v);
+      for (const w of this.dependencies(v, nodes)) {
+        if (!index.has(w)) { strong(w); low.set(v, Math.min(low.get(v), low.get(w))); }
+        else if (onStack.has(w)) low.set(v, Math.min(low.get(v), index.get(w)));
+      }
+      if (low.get(v) === index.get(v)) {
+        const comp = [];
+        for (;;) { const w = stack.pop(); onStack.delete(w); comp.push(w); if (w === v) break; }
+        sccs.push(comp);
+      }
+    };
+    for (const n of nodes) if (!index.has(n)) strong(n);
+    const cycles = [];
+    for (const comp of sccs) {
+      let cyclic = comp.length > 1;
+      if (!cyclic && comp.length === 1) cyclic = this.dependencies(comp[0], nodes).includes(comp[0]);
+      if (cyclic) cycles.push(this.orderCycle(comp, nodes));
+    }
+    cycles.sort((a, b) => ORD(a.join('>'), b.join('>')));
+    return { hasCycles: cycles.length > 0, cycles };
+  }
+  orderCycle(comp, universe) {
+    const members = comp.slice().sort(ORD);
+    if (members.length === 1) return members;
+    const start = members[0], path = [], visited = new Set();
+    const dfs = v => {
+      path.push(v); visited.add(v);
+      for (const w of this.dependencies(v, universe)) {
+        if (!members.includes(w)) continue;
+        if (w === start) return true;
+        if (!visited.has(w) && dfs(w)) return true;
+      }
+      path.pop(); return false;
+    };
+    if (dfs(start)) return path.slice();
+    return members;
+  }
+  orderRawTag(cands, order) {
+    const db = this.db;
+    if (order === 0) cands.sort((a, b) => { const ia = findItem(db, a), ib = findItem(db, b); const d = (ia ? ia.baseValue : 0) - (ib ? ib.baseValue : 0); return d !== 0 ? d : ORD(a, b); });
+    else if (order === 2) { const pref = db.preferredItems; cands.sort((a, b) => { let pa = pref.indexOf(a), pb = pref.indexOf(b); if (pa < 0) pa = Infinity; if (pb < 0) pb = Infinity; return pa !== pb ? pa - pb : ORD(a, b); }); }
+    else cands.sort(ORD);
+  }
+  computeRawMaterials(recipeId, count) {
+    const rep = { recipeId: recipeId || '', count, success: false, hasCycles: false, cycles: [], rawMaterials: [], crafts: [], totalCraftSeconds: 0, message: '' };
+    const r = findRecipe(this.db, recipeId);
+    if (!r) { rep.message = 'Unknown recipe.'; return rep; }
+    if (count <= 0) { rep.message = 'Count must be positive.'; return rep; }
+    const raws = [], crafts = [], cycles = [], path = [];
+    let time = 0;
+    const primaryOut = (p, id) => { let q = 0; for (const o of p.outputs) if (!o.isByproduct && o.itemId === id) q += o.quantity; return q; };
+    const execRecipe = (recipe, times) => {
+      addAmount(crafts, recipe.recipeId, times);
+      time += recipe.durationSeconds * times;
+      for (const ing of recipe.ingredients) {
+        if (ing.quantity <= 0) continue;
+        const need = ing.quantity * times;
+        if (!isTag(ing)) { needItem(ing.itemId, need, null); continue; }
+        const cands = itemsWithTag(this.db, ing.tag);
+        const rawC = [], craftC = [];
+        for (const c of cands) { if (this.isCraftable(c)) craftC.push(c); else rawC.push(c); }
+        this.orderRawTag(rawC, recipe.consumptionOrder);
+        craftC.sort(ORD);
+        if (rawC.length) { addMat(raws, 'tag:' + ing.tag, need); continue; }
+        if (craftC.length) { needItem(craftC[0], need, 'tag:' + ing.tag); continue; }
+        addMat(raws, 'tag:' + ing.tag, need);
+      }
+    };
+    const needItem = (itemId, qty, tagKey) => {
+      const producers = this.producersOf(itemId);
+      if (!producers.length) { addMat(raws, tagKey || itemId, qty); return; }
+      if (path.includes(itemId)) { const at = path.indexOf(itemId); cycles.push(path.slice(at)); addMat(raws, tagKey || itemId, qty); return; }
+      const p = producers[0];
+      const outQty = primaryOut(p, itemId);
+      const batches = Math.ceil(qty / outQty);
+      path.push(itemId); execRecipe(p, batches); path.pop();
+    };
+    execRecipe(r, count);
+    raws.sort((a, b) => ORD(a.key, b.key)); sortById(crafts);
+    rep.rawMaterials = raws; rep.crafts = crafts; rep.totalCraftSeconds = R6(time); rep.cycles = cycles; rep.hasCycles = cycles.length > 0;
+    rep.success = true; rep.message = rep.hasCycles ? 'Completed with cycles.' : 'OK';
+    return rep;
+  }
+  checkRecursiveCraftability(recipeId, count, stockList, unlockedList) {
+    const rep = { recipeId: recipeId || '', count, canCraft: false, missing: [], plannedCrafts: [], lockedBlueprints: [], hasCycles: false, message: '' };
+    const r = findRecipe(this.db, recipeId);
+    if (!r) { rep.message = 'Unknown recipe.'; return rep; }
+    if (count <= 0) { rep.message = 'Count must be positive.'; return rep; }
+    const stock = new Map();
+    for (const a of stockList || []) stock.set(a.itemId !== undefined ? a.itemId : a[0], Math.max(0, a.quantity !== undefined ? a.quantity : a[1]));
+    const unlocked = unlockedList ? new Set(unlockedList) : null;
+    const planned = [], missing = [], locked = [], path = [];
+    let cycles = false;
+    const get = id => stock.get(id) || 0;
+    const save = () => new Map(stock);
+    const load = s => { stock.clear(); for (const [k, v] of s) stock.set(k, v); };
+    const primaryOut = (p, id) => { let q = 0; for (const o of p.outputs) if (!o.isByproduct && o.itemId === id) q += o.quantity; return q; };
+    let acquireRecipeInputs, provideItem, provideTag;
+    provideItem = (itemId, qty) => {
+      if (get(itemId) >= qty) return true;
+      const producers = this.producersOf(itemId);
+      if (!producers.length) { addMat(missing, itemId, qty - get(itemId)); return false; }
+      if (path.includes(itemId)) { cycles = true; addMat(missing, itemId, qty - get(itemId)); return false; }
+      for (const p of producers) {
+        if (p.blueprintId && (!unlocked || !unlocked.has(p.blueprintId))) { if (!locked.includes(p.blueprintId)) locked.push(p.blueprintId); continue; }
+        const deficit = qty - get(itemId);
+        const outQty = primaryOut(p, itemId);
+        const batches = Math.ceil(deficit / outQty);
+        const snap = save();
+        const plannedCopy = planned.map(x => ({ itemId: x.itemId, quantity: x.quantity }));
+        const missingBefore = missing.length, lockedBefore = locked.length;
+        path.push(itemId);
+        const inputsOk = acquireRecipeInputs(p, batches);
+        path.pop();
+        if (inputsOk) {
+          addAmount(planned, p.recipeId, batches);
+          for (const o of p.outputs) if (o.quantity > 0) stock.set(o.itemId, get(o.itemId) + o.quantity * batches);
+          return get(itemId) >= qty;
+        }
+        load(snap);
+        planned.length = 0; planned.push(...plannedCopy);
+        while (missing.length > missingBefore) missing.pop();
+        while (locked.length > lockedBefore) locked.pop();
+      }
+      addMat(missing, itemId, qty - get(itemId));
+      return false;
+    };
+    provideTag = (req, need) => {
+      const cands = itemsWithTag(this.db, req.tag);
+      const tot = () => { let t = 0; for (const c of cands) t += get(c); return t; };
+      if (tot() >= need) return true;
+      const craftable = cands.filter(c => this.isCraftable(c)).sort(ORD);
+      for (const c of craftable) {
+        if (tot() >= need) break;
+        const deficit = need - tot();
+        provideItem(c, get(c) + deficit);
+      }
+      if (tot() >= need) return true;
+      addMat(missing, 'tag:' + req.tag, need - tot());
+      return false;
+    };
+    const orderCons = (cands, order) => { this.orderRawTag(cands, order); if (order === 1) cands.sort((a, b) => { const d = get(b) - get(a); return d !== 0 ? d : ORD(a, b); }); };
+    acquireRecipeInputs = (recipe, times) => {
+      for (const c of recipe.catalysts) if (c.itemId && get(c.itemId) < c.quantity) { addMat(missing, c.itemId, c.quantity - get(c.itemId)); return false; }
+      let ok = true;
+      for (const ing of recipe.ingredients) {
+        if (ing.quantity <= 0) continue;
+        const need = ing.quantity * times;
+        if (!isTag(ing)) {
+          if (!provideItem(ing.itemId, need)) { ok = false; continue; }
+          stock.set(ing.itemId, get(ing.itemId) - need);
+          continue;
+        }
+        if (!provideTag(ing, need)) { ok = false; continue; }
+        const cands = itemsWithTag(this.db, ing.tag);
+        let remaining = need;
+        while (remaining > 0) {
+          orderCons(cands, recipe.consumptionOrder);
+          let pick = null; for (const c of cands) if (get(c) > 0) { pick = c; break; }
+          if (pick == null) break;
+          const take = (recipe.consumptionOrder === 1 && cands.length > 1) ? 1 : Math.min(remaining, get(pick));
+          stock.set(pick, get(pick) - take); remaining -= take;
+        }
+      }
+      return ok;
+    };
+    let top = true;
+    if (r.blueprintId && (!unlocked || !unlocked.has(r.blueprintId))) { locked.push(r.blueprintId); top = false; }
+    const inputs = top && acquireRecipeInputs(r, count);
+    if (inputs) addAmount(planned, r.recipeId, count);
+    rep.canCraft = inputs && missing.length === 0;
+    missing.sort((a, b) => ORD(a.key, b.key)); sortById(planned); locked.sort(ORD);
+    rep.missing = missing; rep.plannedCrafts = planned; rep.lockedBlueprints = locked; rep.hasCycles = cycles;
+    rep.message = rep.canCraft ? 'Craftable (with auto-crafting).' : 'Not craftable.';
+    return rep;
+  }
+}
+
+// ---------------------------------------------------------------- validator
+function validate(db) {
+  const issues = [];
+  const add = (sev, code, target, message) => issues.push({ severity: sev, code, target: target || '', message });
+  if (!db) { add(2, 'DB_NULL', '', 'Database is null.'); return issues; }
+  const itemIds = new Set();
+  for (const it of db.items) {
+    if (!it.itemId) { add(2, 'ITEM_EMPTY_ID', '', 'Item with empty ID.'); continue; }
+    if (itemIds.has(it.itemId)) add(2, 'DUPLICATE_ITEM_ID', it.itemId, 'Duplicate item ID.'); itemIds.add(it.itemId);
+    if (it.baseValue < 0) add(1, 'NEGATIVE_VALUE', it.itemId, 'Negative base value.');
+    if (it.stackLimit < 0) add(2, 'NEGATIVE_STACK_LIMIT', it.itemId, 'Negative stack limit.');
+    for (const y of it.salvageYields) {
+      if (!findItem(db, y.itemId)) add(2, 'ORPHAN_SALVAGE_REF', it.itemId, "Salvage yield references unknown item '" + y.itemId + "'.");
+      if (y.quantity <= 0) add(2, 'NON_POSITIVE_QUANTITY', it.itemId, 'Salvage yield quantity must be positive.');
+    }
+  }
+  const stationIds = new Set();
+  for (const st of db.stations) {
+    if (!st.stationId) { add(2, 'STATION_EMPTY_ID', '', 'Station with empty ID.'); continue; }
+    if (stationIds.has(st.stationId)) add(2, 'DUPLICATE_STATION_ID', st.stationId, 'Duplicate station ID.'); stationIds.add(st.stationId);
+    if (st.maxTier < 1) add(2, 'INVALID_STATION_TIER', st.stationId, 'Station max tier must be at least 1.');
+  }
+  const bpIds = new Set();
+  for (const b of db.blueprints) {
+    if (!b.blueprintId) { add(2, 'BLUEPRINT_EMPTY_ID', '', 'Blueprint with empty ID.'); continue; }
+    if (bpIds.has(b.blueprintId)) add(2, 'DUPLICATE_BLUEPRINT_ID', b.blueprintId, 'Duplicate blueprint ID.'); bpIds.add(b.blueprintId);
+  }
+  const recipeIds = new Set(), usedBp = new Set(), tags = new Set();
+  for (const it of db.items) for (const t of it.tags) tags.add(t);
+  for (const r of db.recipes) {
+    const rid = r.recipeId;
+    if (!rid) add(2, 'RECIPE_EMPTY_ID', '', 'Recipe with empty ID.');
+    else { if (recipeIds.has(rid)) add(2, 'DUPLICATE_RECIPE_ID', rid, 'Duplicate recipe ID.'); recipeIds.add(rid); }
+    if (r.stationId && !stationIds.has(r.stationId)) add(2, 'MISSING_STATION_REF', rid, "Recipe references unknown station '" + r.stationId + "'.");
+    if (r.minStationTier < 1) add(2, 'INVALID_STATION_TIER', rid, 'Minimum station tier must be at least 1.');
+    if (r.stationId) { const st = findStation(db, r.stationId); if (st && r.minStationTier > st.maxTier) add(1, 'TIER_ABOVE_STATION_MAX', rid, 'Minimum tier ' + r.minStationTier + ' exceeds station max tier ' + st.maxTier + '.'); }
+    if (r.durationSeconds < 0 || isNaN(r.durationSeconds)) add(2, 'NEGATIVE_DURATION', rid, 'Craft duration cannot be negative.');
+    if (r.blueprintId) { usedBp.add(r.blueprintId); if (!bpIds.has(r.blueprintId)) add(2, 'MISSING_BLUEPRINT_REF', rid, "Recipe references unknown blueprint '" + r.blueprintId + "'."); }
+    if (!r.ingredients.length) add(2, 'NO_INGREDIENTS', rid, 'Recipe has no ingredients.');
+    for (const ing of r.ingredients) {
+      if (ing.quantity <= 0) add(2, 'NON_POSITIVE_QUANTITY', rid, 'Ingredient quantity must be positive.');
+      if (isTag(ing)) { if (!tags.has(ing.tag)) add(2, 'UNKNOWN_TAG', rid, "No item carries tag '" + ing.tag + "'."); }
+      else if (!ing.itemId || !findItem(db, ing.itemId)) add(2, 'MISSING_ITEM_REF', rid, "Ingredient references unknown item '" + ing.itemId + "'.");
+    }
+    for (const c of r.catalysts) {
+      if (!findItem(db, c.itemId)) add(2, 'MISSING_ITEM_REF', rid, "Catalyst references unknown item '" + c.itemId + "'.");
+      if (c.quantity <= 0) add(2, 'NON_POSITIVE_QUANTITY', rid, 'Catalyst quantity must be positive.');
+    }
+    if (!r.outputs.some(o => !o.isByproduct)) add(2, 'NO_PRIMARY_OUTPUT', rid, 'Recipe has no primary output.');
+    for (const o of r.outputs) {
+      if (!findItem(db, o.itemId)) add(2, 'MISSING_ITEM_REF', rid, "Output references unknown item '" + o.itemId + "'.");
+      if (o.quantity <= 0) add(2, 'NON_POSITIVE_QUANTITY', rid, 'Output quantity must be positive.');
+    }
+  }
+  for (const b of db.blueprints) if (b.blueprintId && !usedBp.has(b.blueprintId)) add(1, 'UNUSED_BLUEPRINT', b.blueprintId, 'Blueprint is not required by any recipe.');
+  const bpMap = new Map();
+  for (const b of db.blueprints) if (b.blueprintId && !bpMap.has(b.blueprintId)) bpMap.set(b.blueprintId, b);
+  const unreachable = (id, path) => {
+    const b = bpMap.get(id);
+    if (!b) return "missing prerequisite '" + id + "'";
+    if (b.unlockedByDefault) return null;
+    if (path.includes(id)) return 'prerequisite cycle ' + path.join(' -> ') + ' -> ' + id;
+    path.push(id);
+    const pre = b.prerequisiteBlueprintIds.slice().sort(ORD);
+    for (const p of pre) { const w = unreachable(p || '', path); if (w != null) { path.pop(); return w; } }
+    path.pop(); return null;
+  };
+  for (const b of db.blueprints) {
+    if (!b.blueprintId) continue;
+    for (const p of b.prerequisiteBlueprintIds) if (!bpMap.has(p || '')) add(2, 'MISSING_BLUEPRINT_REF', b.blueprintId, "Prerequisite references unknown blueprint '" + p + "'.");
+    if (b.unlockedByDefault) continue;
+    const why = unreachable(b.blueprintId, []);
+    if (why != null) add(1, 'UNREACHABLE_BLUEPRINT', b.blueprintId, 'Blueprint can never be unlocked: ' + why + '.');
+  }
+  for (const p of db.preferredItems) if (!findItem(db, p)) add(1, 'MISSING_ITEM_REF', p, 'Preferred item list references unknown item.');
+  if (db.salvageFallbackPercent < 0 || db.salvageFallbackPercent > 1) add(2, 'INVALID_SALVAGE_PERCENT', db.databaseId, 'salvageFallbackPercent must be within 0..1.');
+  for (const c of new Graph(db).detectCycles().cycles) add(1, 'CIRCULAR_DEPENDENCY', c.join('>'), 'Circular recipe dependency: ' + c.join(' -> ') + ' -> ' + c[0] + '.');
+  const SEV = ['Info', 'Warning', 'Error'];
+  issues.forEach(i => { i.severityName = SEV[i.severity]; });
+  issues.sort((a, b) => (b.severity - a.severity) || ORD(a.code, b.code) || ORD(a.target, b.target) || ORD(a.message, b.message));
+  return issues;
+}
+
+root.ForgeCraft = { normalizeDb, normalizeSnapshot, Stockpile, Engine, Graph, validate, serializeDatabase, serializeSnapshot, itemsWithTag, findItem, findRecipe, ORDER_NAMES, R6 };
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+<script>
+(function(root){
+root.ForgeCraftPresets = {
+  "medieval_blacksmith": { db: {"format":"forgecraft-database","schemaVersion":1,"databaseId":"medieval_blacksmith","displayName":"Medieval Blacksmith","salvageFallbackPercent":0.5,"salvageMinimumOne":true,"preferredItems":["pine_log"],"items":[{"itemId":"bp_plate_armor_item","displayName":"Plate Armor Blueprint","category":"blueprint","baseValue":20,"stackLimit":0,"tags":[],"salvageYields":[]},{"itemId":"charcoal","displayName":"Charcoal","category":"fuel","baseValue":1,"stackLimit":0,"tags":["fuel"],"salvageYields":[]},{"itemId":"coal","displayName":"Coal","category":"fuel","baseValue":1,"stackLimit":0,"tags":["fuel"],"salvageYields":[]},{"itemId":"copper_dagger","displayName":"Copper Dagger","category":"weapon","baseValue":14,"stackLimit":0,"tags":["weapon"],"salvageYields":[]},{"itemId":"copper_ingot","displayName":"Copper Ingot","category":"metal","baseValue":5,"stackLimit":0,"tags":["ingot","metal"],"salvageYields":[]},{"itemId":"copper_ore","displayName":"Copper Ore","category":"ore","baseValue":2,"stackLimit":0,"tags":["ore"],"salvageYields":[]},{"itemId":"iron_ingot","displayName":"Iron Ingot","category":"metal","baseValue":6,"stackLimit":0,"tags":["ingot","metal"],"salvageYields":[]},{"itemId":"iron_nugget","displayName":"Iron Nugget","category":"metal","baseValue":1,"stackLimit":0,"tags":["metal","nugget"],"salvageYields":[]},{"itemId":"iron_ore","displayName":"Iron Ore","category":"ore","baseValue":2,"stackLimit":0,"tags":["ore"],"salvageYields":[]},{"itemId":"iron_plate","displayName":"Iron Plate Armor","category":"armor","baseValue":60,"stackLimit":0,"tags":["armor"],"salvageYields":[]},{"itemId":"iron_shield","displayName":"Iron Shield","category":"armor","baseValue":26,"stackLimit":0,"tags":["armor"],"salvageYields":[]},{"itemId":"iron_sword","displayName":"Iron Sword","category":"weapon","baseValue":30,"stackLimit":0,"tags":["weapon"],"salvageYields":[{"itemId":"iron_ingot","quantity":1},{"itemId":"wood_handle","quantity":1}]},{"itemId":"leather","displayName":"Leather","category":"material","baseValue":3,"stackLimit":0,"tags":["leather"],"salvageYields":[]},{"itemId":"oak_log","displayName":"Oak Log","category":"wood","baseValue":1,"stackLimit":0,"tags":["wood"],"salvageYields":[]},{"itemId":"pine_log","displayName":"Pine Log","category":"wood","baseValue":1,"stackLimit":0,"tags":["wood"],"salvageYields":[]},{"itemId":"wood_handle","displayName":"Wooden Handle","category":"component","baseValue":3,"stackLimit":0,"tags":["component"],"salvageYields":[]}],"stations":[{"stationId":"anvil","displayName":"Anvil","maxTier":2},{"stationId":"smelter","displayName":"Smelter","maxTier":2},{"stationId":"workbench","displayName":"Workbench","maxTier":1}],"blueprints":[{"blueprintId":"bp_plate_armor","displayName":"Plate Armor Blueprint","unlockedByDefault":false,"prerequisiteBlueprintIds":[]}],"recipes":[{"recipeId":"r_charcoal","displayName":"Burn Charcoal","stationId":"smelter","minStationTier":1,"blueprintId":"","durationSeconds":2,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"","tag":"wood","quantity":1}],"catalysts":[],"outputs":[{"itemId":"charcoal","quantity":2,"isByproduct":false}]},{"recipeId":"r_copper_dagger","displayName":"Forge Copper Dagger","stationId":"anvil","minStationTier":1,"blueprintId":"","durationSeconds":3,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"copper_ingot","tag":"","quantity":1},{"itemId":"wood_handle","tag":"","quantity":1}],"catalysts":[],"outputs":[{"itemId":"copper_dagger","quantity":1,"isByproduct":false}]},{"recipeId":"r_copper_ingot","displayName":"Smelt Copper Ingot","stationId":"smelter","minStationTier":1,"blueprintId":"","durationSeconds":3,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"copper_ore","tag":"","quantity":2},{"itemId":"","tag":"fuel","quantity":1}],"catalysts":[],"outputs":[{"itemId":"copper_ingot","quantity":1,"isByproduct":false}]},{"recipeId":"r_iron_ingot","displayName":"Smelt Iron Ingot","stationId":"smelter","minStationTier":1,"blueprintId":"","durationSeconds":4,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"iron_ore","tag":"","quantity":2},{"itemId":"","tag":"fuel","quantity":1}],"catalysts":[],"outputs":[{"itemId":"iron_ingot","quantity":1,"isByproduct":false}]},{"recipeId":"r_iron_nuggets","displayName":"Break Ingot into Nuggets","stationId":"anvil","minStationTier":1,"blueprintId":"","durationSeconds":0,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"iron_ingot","tag":"","quantity":1}],"catalysts":[],"outputs":[{"itemId":"iron_nugget","quantity":4,"isByproduct":false}]},{"recipeId":"r_iron_plate","displayName":"Forge Plate Armor","stationId":"anvil","minStationTier":2,"blueprintId":"bp_plate_armor","durationSeconds":12,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"iron_ingot","tag":"","quantity":6},{"itemId":"leather","tag":"","quantity":2}],"catalysts":[],"outputs":[{"itemId":"iron_plate","quantity":1,"isByproduct":false}]},{"recipeId":"r_iron_shield","displayName":"Forge Iron Shield","stationId":"anvil","minStationTier":1,"blueprintId":"","durationSeconds":6,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"iron_ingot","tag":"","quantity":2},{"itemId":"","tag":"wood","quantity":2},{"itemId":"leather","tag":"","quantity":1}],"catalysts":[],"outputs":[{"itemId":"iron_shield","quantity":1,"isByproduct":false}]},{"recipeId":"r_iron_sword","displayName":"Forge Iron Sword","stationId":"anvil","minStationTier":1,"blueprintId":"","durationSeconds":6,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"iron_ingot","tag":"","quantity":2},{"itemId":"wood_handle","tag":"","quantity":1}],"catalysts":[],"outputs":[{"itemId":"iron_sword","quantity":1,"isByproduct":false}]},{"recipeId":"r_nuggets_to_ingot","displayName":"Combine Nuggets into Ingot","stationId":"smelter","minStationTier":1,"blueprintId":"","durationSeconds":2,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"iron_nugget","tag":"","quantity":4}],"catalysts":[],"outputs":[{"itemId":"iron_ingot","quantity":1,"isByproduct":false}]},{"recipeId":"r_wood_handle","displayName":"Carve Handle","stationId":"workbench","minStationTier":1,"blueprintId":"","durationSeconds":0,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"","tag":"wood","quantity":1}],"catalysts":[],"outputs":[{"itemId":"wood_handle","quantity":1,"isByproduct":false}]}]}, stock: [["coal",3],["copper_ore",4],["iron_ore",12],["leather",3],["oak_log",5],["pine_log",2]] },
+  "survival_camp": { db: {"format":"forgecraft-database","schemaVersion":1,"databaseId":"survival_camp","displayName":"Survival Camp","salvageFallbackPercent":0.5,"salvageMinimumOne":true,"preferredItems":[],"items":[{"itemId":"bandage","displayName":"Bandage","category":"medical","baseValue":6,"stackLimit":0,"tags":["medical"],"salvageYields":[]},{"itemId":"campfire_kit","displayName":"Campfire Kit","category":"building","baseValue":8,"stackLimit":0,"tags":[],"salvageYields":[]},{"itemId":"clean_water","displayName":"Clean Water","category":"liquid","baseValue":2,"stackLimit":0,"tags":[],"salvageYields":[]},{"itemId":"cloth","displayName":"Cloth","category":"material","baseValue":2,"stackLimit":0,"tags":["cloth"],"salvageYields":[]},{"itemId":"dirty_water","displayName":"Dirty Water","category":"liquid","baseValue":0,"stackLimit":0,"tags":["water"],"salvageYields":[]},{"itemId":"fiber","displayName":"Plant Fiber","category":"plant","baseValue":1,"stackLimit":0,"tags":["fiber"],"salvageYields":[]},{"itemId":"flint","displayName":"Flint","category":"stone","baseValue":2,"stackLimit":0,"tags":["stone"],"salvageYields":[]},{"itemId":"herb_green","displayName":"Green Herb","category":"herb","baseValue":2,"stackLimit":0,"tags":["herb"],"salvageYields":[]},{"itemId":"herb_red","displayName":"Red Herb","category":"herb","baseValue":3,"stackLimit":0,"tags":["herb"],"salvageYields":[]},{"itemId":"herbal_salve","displayName":"Herbal Salve","category":"medical","baseValue":9,"stackLimit":0,"tags":["medical"],"salvageYields":[]},{"itemId":"log","displayName":"Log","category":"wood","baseValue":2,"stackLimit":0,"tags":["fuel","wood"],"salvageYields":[]},{"itemId":"rope","displayName":"Rope","category":"material","baseValue":3,"stackLimit":0,"tags":[],"salvageYields":[]},{"itemId":"stick","displayName":"Stick","category":"wood","baseValue":1,"stackLimit":0,"tags":["wood"],"salvageYields":[]},{"itemId":"stone","displayName":"Stone","category":"stone","baseValue":1,"stackLimit":0,"tags":["stone"],"salvageYields":[]},{"itemId":"stone_axe","displayName":"Stone Axe","category":"tool","baseValue":10,"stackLimit":0,"tags":["tool"],"salvageYields":[{"itemId":"stick","quantity":1},{"itemId":"stone","quantity":1}]},{"itemId":"torch","displayName":"Torch","category":"tool","baseValue":3,"stackLimit":0,"tags":[],"salvageYields":[]}],"stations":[{"stationId":"campfire","displayName":"Campfire","maxTier":1},{"stationId":"hands","displayName":"Bare Hands","maxTier":1},{"stationId":"herbalist_table","displayName":"Herbalist Table","maxTier":2},{"stationId":"workbench","displayName":"Workbench","maxTier":2}],"blueprints":[{"blueprintId":"bp_campfire_kit","displayName":"Campfire Kit","unlockedByDefault":false,"prerequisiteBlueprintIds":[]},{"blueprintId":"bp_herbal_salve","displayName":"Herbal Salve","unlockedByDefault":false,"prerequisiteBlueprintIds":["bp_campfire_kit"]},{"blueprintId":"bp_stone_axe","displayName":"Stone Axe","unlockedByDefault":true,"prerequisiteBlueprintIds":[]}],"recipes":[{"recipeId":"r_bandage","displayName":"Make Bandage","stationId":"herbalist_table","minStationTier":1,"blueprintId":"","durationSeconds":3,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"cloth","tag":"","quantity":2},{"itemId":"","tag":"herb","quantity":1}],"catalysts":[],"outputs":[{"itemId":"bandage","quantity":1,"isByproduct":false}]},{"recipeId":"r_campfire_kit","displayName":"Build Campfire Kit","stationId":"workbench","minStationTier":2,"blueprintId":"bp_campfire_kit","durationSeconds":6,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"log","tag":"","quantity":3},{"itemId":"stone","tag":"","quantity":4},{"itemId":"flint","tag":"","quantity":1}],"catalysts":[],"outputs":[{"itemId":"campfire_kit","quantity":1,"isByproduct":false}]},{"recipeId":"r_clean_water","displayName":"Boil Water","stationId":"campfire","minStationTier":1,"blueprintId":"","durationSeconds":5,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"dirty_water","tag":"","quantity":1},{"itemId":"","tag":"fuel","quantity":1}],"catalysts":[],"outputs":[{"itemId":"clean_water","quantity":1,"isByproduct":false}]},{"recipeId":"r_cloth","displayName":"Weave Cloth","stationId":"workbench","minStationTier":1,"blueprintId":"","durationSeconds":4,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"","tag":"fiber","quantity":4}],"catalysts":[],"outputs":[{"itemId":"cloth","quantity":1,"isByproduct":false}]},{"recipeId":"r_herbal_salve","displayName":"Brew Herbal Salve","stationId":"herbalist_table","minStationTier":2,"blueprintId":"bp_herbal_salve","durationSeconds":10,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"","tag":"herb","quantity":2},{"itemId":"clean_water","tag":"","quantity":1}],"catalysts":[],"outputs":[{"itemId":"herbal_salve","quantity":1,"isByproduct":false}]},{"recipeId":"r_rope","displayName":"Twist Rope","stationId":"hands","minStationTier":1,"blueprintId":"","durationSeconds":0,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"","tag":"fiber","quantity":3}],"catalysts":[],"outputs":[{"itemId":"rope","quantity":1,"isByproduct":false}]},{"recipeId":"r_stone_axe","displayName":"Craft Stone Axe","stationId":"workbench","minStationTier":1,"blueprintId":"bp_stone_axe","durationSeconds":8,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"stick","tag":"","quantity":1},{"itemId":"stone","tag":"","quantity":2},{"itemId":"","tag":"fiber","quantity":1}],"catalysts":[],"outputs":[{"itemId":"stone_axe","quantity":1,"isByproduct":false}]},{"recipeId":"r_torch","displayName":"Make Torch","stationId":"hands","minStationTier":1,"blueprintId":"","durationSeconds":0,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"stick","tag":"","quantity":1},{"itemId":"cloth","tag":"","quantity":1}],"catalysts":[],"outputs":[{"itemId":"torch","quantity":2,"isByproduct":false}]}]}, stock: [["cloth",3],["dirty_water",3],["fiber",10],["flint",1],["herb_green",3],["herb_red",2],["log",4],["stick",6],["stone",5]] },
+  "factory_automation": { db: {"format":"forgecraft-database","schemaVersion":1,"databaseId":"factory_automation","displayName":"Factory Automation","salvageFallbackPercent":0.25,"salvageMinimumOne":true,"preferredItems":[],"items":[{"itemId":"advanced_circuit","displayName":"Advanced Circuit","category":"component","baseValue":40,"stackLimit":0,"tags":["component"],"salvageYields":[]},{"itemId":"circuit","displayName":"Circuit","category":"component","baseValue":12,"stackLimit":0,"tags":["component"],"salvageYields":[]},{"itemId":"copper_plate","displayName":"Copper Plate","category":"metal","baseValue":3,"stackLimit":0,"tags":["metal"],"salvageYields":[]},{"itemId":"copper_wire","displayName":"Copper Wire","category":"component","baseValue":2,"stackLimit":0,"tags":["wire"],"salvageYields":[]},{"itemId":"gear_assembly","displayName":"Gear Assembly","category":"product","baseValue":30,"stackLimit":0,"tags":[],"salvageYields":[]},{"itemId":"iron_gear","displayName":"Iron Gear","category":"component","baseValue":6,"stackLimit":0,"tags":["component"],"salvageYields":[]},{"itemId":"iron_plate","displayName":"Iron Plate","category":"metal","baseValue":3,"stackLimit":0,"tags":["metal"],"salvageYields":[]},{"itemId":"motor","displayName":"Electric Motor","category":"component","baseValue":35,"stackLimit":0,"tags":["component"],"salvageYields":[{"itemId":"copper_wire","quantity":1},{"itemId":"iron_gear","quantity":1}]},{"itemId":"plastic","displayName":"Plastic","category":"material","baseValue":2,"stackLimit":0,"tags":["plastic"],"salvageYields":[]},{"itemId":"robot_frame","displayName":"Robot Frame","category":"product","baseValue":150,"stackLimit":0,"tags":[],"salvageYields":[]},{"itemId":"scrap_a","displayName":"Scrap A","category":"scrap","baseValue":1,"stackLimit":0,"tags":[],"salvageYields":[]},{"itemId":"scrap_b","displayName":"Scrap B","category":"scrap","baseValue":1,"stackLimit":0,"tags":[],"salvageYields":[]},{"itemId":"steel_mold","displayName":"Steel Mold","category":"tool","baseValue":50,"stackLimit":0,"tags":["mold"],"salvageYields":[]}],"stations":[{"stationId":"assembler","displayName":"Assembler","maxTier":3},{"stationId":"electronics_bench","displayName":"Electronics Bench","maxTier":2},{"stationId":"press","displayName":"Press","maxTier":2}],"blueprints":[{"blueprintId":"bp_robot_frame","displayName":"Robot Frame","unlockedByDefault":false,"prerequisiteBlueprintIds":[]}],"recipes":[{"recipeId":"r_advanced_circuit","displayName":"Assemble Advanced Circuit","stationId":"electronics_bench","minStationTier":2,"blueprintId":"","durationSeconds":3,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"circuit","tag":"","quantity":2},{"itemId":"plastic","tag":"","quantity":2},{"itemId":"copper_wire","tag":"","quantity":4}],"catalysts":[],"outputs":[{"itemId":"advanced_circuit","quantity":1,"isByproduct":false}]},{"recipeId":"r_circuit","displayName":"Assemble Circuit","stationId":"electronics_bench","minStationTier":1,"blueprintId":"","durationSeconds":1,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"iron_plate","tag":"","quantity":1},{"itemId":"copper_wire","tag":"","quantity":3}],"catalysts":[],"outputs":[{"itemId":"circuit","quantity":1,"isByproduct":false}]},{"recipeId":"r_copper_wire","displayName":"Draw Copper Wire","stationId":"press","minStationTier":1,"blueprintId":"","durationSeconds":0.5,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"copper_plate","tag":"","quantity":1}],"catalysts":[],"outputs":[{"itemId":"copper_wire","quantity":2,"isByproduct":false}]},{"recipeId":"r_gear_assembly","displayName":"Press Gear Assembly","stationId":"press","minStationTier":2,"blueprintId":"","durationSeconds":1,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"iron_gear","tag":"","quantity":2},{"itemId":"iron_plate","tag":"","quantity":1}],"catalysts":[{"itemId":"steel_mold","quantity":1}],"outputs":[{"itemId":"gear_assembly","quantity":1,"isByproduct":false}]},{"recipeId":"r_iron_gear","displayName":"Press Iron Gear","stationId":"press","minStationTier":1,"blueprintId":"","durationSeconds":0.5,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"iron_plate","tag":"","quantity":2}],"catalysts":[],"outputs":[{"itemId":"iron_gear","quantity":1,"isByproduct":false}]},{"recipeId":"r_motor","displayName":"Assemble Motor","stationId":"assembler","minStationTier":1,"blueprintId":"","durationSeconds":2,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"iron_gear","tag":"","quantity":1},{"itemId":"copper_wire","tag":"","quantity":2},{"itemId":"iron_plate","tag":"","quantity":1}],"catalysts":[],"outputs":[{"itemId":"motor","quantity":1,"isByproduct":false}]},{"recipeId":"r_robot_frame","displayName":"Assemble Robot Frame","stationId":"assembler","minStationTier":3,"blueprintId":"bp_robot_frame","durationSeconds":10,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"motor","tag":"","quantity":2},{"itemId":"advanced_circuit","tag":"","quantity":2},{"itemId":"gear_assembly","tag":"","quantity":1},{"itemId":"iron_plate","tag":"","quantity":5}],"catalysts":[],"outputs":[{"itemId":"robot_frame","quantity":1,"isByproduct":false}]},{"recipeId":"r_scrap_a","displayName":"Reprocess Scrap B","stationId":"assembler","minStationTier":1,"blueprintId":"","durationSeconds":1,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"scrap_b","tag":"","quantity":1}],"catalysts":[],"outputs":[{"itemId":"scrap_a","quantity":1,"isByproduct":false}]},{"recipeId":"r_scrap_b","displayName":"Reprocess Scrap A","stationId":"assembler","minStationTier":1,"blueprintId":"","durationSeconds":1,"consumptionOrder":"LowestValueFirst","ingredients":[{"itemId":"scrap_a","tag":"","quantity":1}],"catalysts":[],"outputs":[{"itemId":"scrap_b","quantity":1,"isByproduct":false}]}]}, stock: [["copper_plate",12],["iron_plate",30],["plastic",6],["steel_mold",1]] }
+};
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+<script>
+(function(){
+'use strict';
+const FC = window.ForgeCraft;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmt = v => String(Math.round(v * 1000) / 1000);
+const S = { preset: 'medieval_blacksmith', db: null, stock: null, engine: null, station: '', tier: 1, count: 1, sel: null, playing: false, speed: 1, last: 0, tree: null };
+
+function log(m) { const d = document.createElement('div'); d.textContent = m; $('log').prepend(d); }
+function amounts(l) { return l.length ? l.map(a => a.quantity + ' ' + a.itemId).join(', ') : 'nothing'; }
+
+function loadPreset(id) {
+  S.preset = id;
+  const p = window.ForgeCraftPresets[id];
+  S.db = FC.normalizeDb(p.db);
+  S.stock = new FC.Stockpile(S.db);
+  for (const [k, n] of p.stock) S.stock.setCount(k, n);
+  S.engine = new FC.Engine(S.db, S.stock);
+  S.station = S.db.stations.length ? S.db.stations.slice().sort((a, b) => a.stationId < b.stationId ? -1 : 1)[0].stationId : '';
+  S.tier = 1; S.count = 1; S.sel = null; S.playing = false;
+  $('tierInp').value = 1; $('countInp').value = 1;
+  $('jsonText').value = ''; $('jsonStatus').textContent = '';
+  log('Loaded ' + S.db.displayName);
+  renderAll();
+}
+
+function stationIds() { return S.db.stations.map(s => s.stationId).sort(); }
+function sortedRecipes() { return S.db.recipes.slice().sort((a, b) => a.recipeId < b.recipeId ? -1 : 1); }
+function itemName(id) { const it = FC.findItem(S.db, id); return it ? it.displayName : id; }
+
+function renderPresets() {
+  const box = $('presets'); box.innerHTML = '';
+  for (const id of Object.keys(window.ForgeCraftPresets)) {
+    const b = document.createElement('button');
+    b.textContent = FC.normalizeDb(window.ForgeCraftPresets[id].db).displayName;
+    b.dataset.preset = id;
+    if (id === S.preset) b.className = 'on';
+    b.onclick = () => loadPreset(id);
+    box.appendChild(b);
+  }
+}
+
+function renderStock() {
+  const items = S.db.items.slice().sort((a, b) => a.itemId < b.itemId ? -1 : 1);
+  let h = '<tr><th>Item</th><th>Tags</th><th class="num">Qty</th><th></th></tr>';
+  for (const it of items) {
+    const c = S.stock.getCount(it.itemId);
+    h += '<tr><td title="' + esc(it.itemId) + '">' + esc(it.displayName) + '</td><td class="muted" style="font-size:11.5px">' + esc(it.tags.join(', ')) + '</td>' +
+      '<td class="num" data-stock="' + esc(it.itemId) + '">' + c + '</td><td style="white-space:nowrap"><button class="sm" data-add="' + esc(it.itemId) + '">+</button> <button class="sm" data-sub="' + esc(it.itemId) + '">−</button></td></tr>';
+  }
+  $('stockTable').innerHTML = h;
+  $('stockCount').textContent = S.stock.getAllItemIds().length + ' kinds';
+  $('stockTable').querySelectorAll('[data-add]').forEach(b => b.onclick = () => { const id = b.dataset.add; S.stock.setCount(id, S.stock.getCount(id) + 1); renderAll(); });
+  $('stockTable').querySelectorAll('[data-sub]').forEach(b => b.onclick = () => { const id = b.dataset.sub; S.stock.setCount(id, Math.max(0, S.stock.getCount(id) - 1)); renderAll(); });
+}
+
+function renderBlueprints() {
+  const box = $('bpList'); box.innerHTML = '';
+  if (!S.db.blueprints.length) { box.innerHTML = '<span class="muted">No blueprints.</span>'; return; }
+  for (const b of S.db.blueprints.slice().sort((a, b) => a.blueprintId < b.blueprintId ? -1 : 1)) {
+    const un = S.engine.isBlueprintUnlocked(b.blueprintId);
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;padding:3px 0;gap:6px';
+    row.innerHTML = '<span>' + (un ? '● ' : '○ ') + esc(b.displayName || b.blueprintId) + (b.prerequisiteBlueprintIds.length ? ' <span class="muted" style="font-size:11.5px">needs ' + esc(b.prerequisiteBlueprintIds.join(', ')) + '</span>' : '') + '</span>';
+    const btn = document.createElement('button'); btn.className = 'sm'; btn.textContent = un ? 'Lock' : 'Unlock'; btn.dataset.bp = b.blueprintId;
+    btn.onclick = () => { if (un) S.engine.lockBlueprint(b.blueprintId); else if (!S.engine.unlockBlueprint(b.blueprintId)) log('Cannot unlock ' + b.blueprintId + ': a prerequisite is locked.'); renderAll(); };
+    row.appendChild(btn); box.appendChild(row);
+  }
+}
+
+function renderStations() {
+  const ids = stationIds();
+  const opts = ids.map(s => '<option value="' + esc(s) + '"' + (s === S.station ? ' selected' : '') + '>' + esc(s) + '</option>').join('');
+  $('stationSel').innerHTML = opts;
+  $('stSpeedStation').innerHTML = opts;
+  let h = '<tr><th>Station</th><th class="num">Max tier</th><th class="num">Speed</th></tr>';
+  for (const s of S.db.stations.slice().sort((a, b) => a.stationId < b.stationId ? -1 : 1)) h += '<tr><td>' + esc(s.displayName) + '</td><td class="num">' + s.maxTier + '</td><td class="num">' + fmt(S.engine.getStationSpeed(s.stationId)) + '×</td></tr>';
+  $('stationTable').innerHTML = h;
+}
+
+function ingText(g) { return g.quantity + ' ' + (g.tag ? '<span class="tag" title="any item tagged ' + esc(g.tag) + ': ' + esc(FC.itemsWithTag(S.db, g.tag).join(', ')) + '">any ' + esc(g.tag) + '</span>' : esc(g.itemId)); }
+
+function renderRecipes() {
+  const box = $('recipeList'); box.innerHTML = '';
+  for (const r of sortedRecipes()) {
+    const c = S.engine.canCraft(r.recipeId, S.count, S.station, S.tier);
+    const div = document.createElement('div');
+    div.className = 'recipe' + (S.sel === r.recipeId ? ' sel' : '');
+    div.dataset.recipe = r.recipeId;
+    let badge;
+    if (c.canCraft) badge = '<span class="badge b-ok">craftable</span>';
+    else if (c.status === 'BlueprintLocked') badge = '<span class="badge b-lock">blueprint locked</span>';
+    else badge = '<span class="badge b-bad">' + esc(reasonText(c)) + '</span>';
+    const outs = r.outputs.map(o => o.quantity + ' ' + o.itemId + (o.isByproduct ? ' (byproduct)' : '')).join(', ');
+    div.innerHTML = '<div class="row"><span class="name">' + esc(r.displayName) + '</span>' + badge + '<span class="badge b-max" data-max="' + esc(r.recipeId) + '">max ' + c.maxCraftable + '</span></div>' +
+      '<div class="detail">' + r.ingredients.map(ingText).join(' + ') + (r.catalysts.length ? ' <span class="muted">(catalyst: ' + r.catalysts.map(x => x.quantity + ' ' + esc(x.itemId)).join(', ') + ')</span>' : '') + ' → ' + esc(outs) +
+      ' · ' + esc(r.stationId || 'any') + ' T' + r.minStationTier + ' · ' + (r.durationSeconds > 0 ? fmt(r.durationSeconds) + ' s' : 'instant') + (r.blueprintId ? ' · ' + esc(r.blueprintId) : '') + '</div>';
+    if (S.sel === r.recipeId) {
+      const acts = document.createElement('div'); acts.className = 'acts';
+      const plan = c.plannedConsumption.length ? 'Would consume: ' + amounts(c.plannedConsumption) : '';
+      acts.innerHTML = '<button class="sm primary" data-craft="' + esc(r.recipeId) + '">Craft ×' + S.count + '</button><button class="sm" data-queue="' + esc(r.recipeId) + '">Queue ×' + S.count + '</button><button class="sm" data-tree="' + esc(r.recipeId) + '">Show tree</button><span class="status">' + esc(plan) + '</span>';
+      div.appendChild(acts);
+    }
+    div.onclick = ev => { if (ev.target.tagName !== 'BUTTON') { S.sel = r.recipeId; renderRecipes(); } };
+    box.appendChild(div);
+  }
+  box.querySelectorAll('[data-craft]').forEach(b => b.onclick = () => {
+    const id = b.dataset.craft; const res = S.engine.craftInstant(id, S.count, S.station, S.tier);
+    log(res.success ? 'Crafted ' + amounts(res.produced) + ' using ' + amounts(res.consumed) : 'Craft ' + id + ' failed: ' + res.check.status + (res.message && res.message !== res.check.message ? ' — ' + res.message : ''));
+    renderAll();
+  });
+  box.querySelectorAll('[data-queue]').forEach(b => b.onclick = () => {
+    const id = b.dataset.queue; const res = S.engine.enqueueCraft(id, S.count, S.station, S.tier);
+    log(res.success ? (res.completedImmediately ? 'Completed immediately: ' + amounts(res.produced) : 'Queued job #' + res.job.jobId + ' (' + id + ', reserved ' + amounts(res.job.reserved) + ')') : 'Queue ' + id + ' failed: ' + res.check.status);
+    renderAll();
+  });
+  box.querySelectorAll('[data-tree]').forEach(b => b.onclick = () => { $('treeRecipe').value = b.dataset.tree; renderTree(); });
+}
+function reasonText(c) {
+  switch (c.status) {
+    case 'StationMismatch': return 'needs ' + c.requiredStationId;
+    case 'InsufficientStationTier': return 'needs tier ' + c.requiredStationTier;
+    case 'MissingCatalyst': return 'missing catalyst ' + c.missingCatalysts.map(m => m.itemId).join(', ');
+    case 'MissingIngredients': return 'missing ' + c.missingIngredients.map(m => m.missing + ' ' + m.key).join(', ');
+    default: return c.status;
+  }
+}
+
+function renderQueue() {
+  $('playBtn').textContent = S.playing && !S.engine.paused ? 'Pause' : 'Play';
+  $('queueState').textContent = S.engine.paused ? 'paused' : (S.playing ? 'running' : 'stopped');
+  const q = S.engine.getQueue();
+  const box = $('queueList');
+  if (!q.length) { box.innerHTML = '<div class="muted">Queue is empty. Select a recipe and press Queue.</div>'; return; }
+  box.innerHTML = '';
+  for (const j of q) {
+    const d = document.createElement('div'); d.className = 'job'; d.dataset.job = j.jobId;
+    const frac = j.totalSeconds > 0 ? Math.max(0, Math.min(1, 1 - j.remainingSeconds / j.totalSeconds)) : 1;
+    d.innerHTML = '<span class="mono">#' + j.jobId + '</span><div>' + esc(j.recipeId) + ' ×' + j.count + ' <span class="muted">@ ' + esc(j.stationId) + ' (' + fmt(S.engine.getStationSpeed(j.stationId)) + '×)</span>' + (j.paused ? ' <span class="badge b-lock">paused</span>' : '') + '<div class="bar' + (j.paused ? ' paused' : '') + '"><i style="width:' + (frac * 100).toFixed(1) + '%"></i></div></div>' +
+      '<span class="mono num">' + fmt(j.remainingSeconds) + ' / ' + fmt(j.totalSeconds) + ' s</span><span style="white-space:nowrap"><button class="sm" data-pj="' + j.jobId + '">' + (j.paused ? 'Resume' : 'Pause') + '</button> <button class="sm" data-cj="' + j.jobId + '">Cancel</button></span>';
+    box.appendChild(d);
+  }
+  box.querySelectorAll('[data-pj]').forEach(b => b.onclick = () => { const id = +b.dataset.pj; const j = S.engine.findJob(id); if (j.paused) S.engine.resumeJob(id); else S.engine.pauseJob(id); renderAll(); });
+  box.querySelectorAll('[data-cj]').forEach(b => b.onclick = () => { const id = +b.dataset.cj; const r = S.engine.cancelQueuedJob(id, parseFloat($('refundInp').value)); log(r.success ? 'Cancelled #' + id + ', refunded ' + amounts(r.refunded) : 'Cancel failed'); renderAll(); });
+}
+
+function treeLines(g, r, times, depth, path, out) {
+  const ind = '    '.repeat(depth);
+  out.push(ind + '<span class="rid">' + esc(r.recipeId) + '</span> ×' + times + (r.durationSeconds > 0 ? '  (' + fmt(r.durationSeconds * times) + ' s)' : '  (instant)'));
+  for (const ing of r.ingredients) {
+    const need = ing.quantity * times;
+    if (!ing.tag) { itemLine(g, ing.itemId, need, depth + 1, path, out, null); continue; }
+    const cands = FC.itemsWithTag(S.db, ing.tag);
+    const rawC = cands.filter(c => !g.isCraftable(c));
+    const craftC = cands.filter(c => g.isCraftable(c)).sort();
+    if (rawC.length || !craftC.length) out.push(ind + '    ' + need + ' × <span class="raw">tag:' + esc(ing.tag) + '</span>  [raw: ' + esc(cands.join('/')) + ']');
+    else itemLine(g, craftC[0], need, depth + 1, path, out, 'tag:' + ing.tag);
+  }
+}
+function itemLine(g, id, need, depth, path, out, via) {
+  const ind = '    '.repeat(depth);
+  const label = need + ' × ' + esc(id) + (via ? '  (for ' + esc(via) + ')' : '');
+  const ps = g.producersOf(id);
+  if (!ps.length) { out.push(ind + label.replace(esc(id), '<span class="raw">' + esc(id) + '</span>') + '  [raw]'); return; }
+  if (path.includes(id)) { out.push(ind + '<span class="cyc">' + label + '  [cycle, expansion stopped]</span>'); return; }
+  const p = ps[0];
+  let oq = 0; for (const o of p.outputs) if (!o.isByproduct && o.itemId === id) oq += o.quantity;
+  out.push(ind + label);
+  path.push(id); treeLines(g, p, Math.ceil(need / oq), depth + 1, path, out); path.pop();
+}
+function renderTree() {
+  const recs = sortedRecipes();
+  $('treeRecipe').innerHTML = recs.map(r => '<option value="' + esc(r.recipeId) + '">' + esc(r.recipeId) + '</option>').join('');
+  if (S.tree && recs.some(r => r.recipeId === S.tree)) $('treeRecipe').value = S.tree;
+  const id = $('treeRecipe').value; S.tree = id;
+  const count = Math.max(1, parseInt($('treeCount').value, 10) || 1);
+  const r = FC.findRecipe(S.db, id); if (!r) return;
+  const g = new FC.Graph(S.db);
+  const lines = []; treeLines(g, r, count, 0, [], lines);
+  $('treeView').innerHTML = lines.join('\n');
+  const raw = g.computeRawMaterials(id, count);
+  const rec = g.checkRecursiveCraftability(id, count, S.stock.toSortedList(), S.engine.getUnlockedBlueprints());
+  $('treeSummary').innerHTML = 'Raw materials: ' + esc(raw.rawMaterials.map(m => m.quantity + ' ' + m.key).join(', ')) + '<br>Total craft time: ' + fmt(raw.totalCraftSeconds) + ' s' + (raw.hasCycles ? ' · <span style="color:#e7a99c">cycle detected: ' + esc(raw.cycles.map(c => c.join(' → ')).join('; ')) + '</span>' : '') +
+    '<br>With auto-crafted intermediates: ' + (rec.canCraft ? '<span style="color:#b8d8a6">craftable</span> (' + esc(rec.plannedCrafts.map(c => c.itemId + ' ×' + c.quantity).join(', ')) + ')' : '<span style="color:#e7a99c">not craftable</span>' + (rec.missing.length ? ' — missing ' + esc(rec.missing.map(m => m.quantity + ' ' + m.key).join(', ')) : '') + (rec.lockedBlueprints.length ? ' — locked ' + esc(rec.lockedBlueprints.join(', ')) : ''));
+}
+
+function renderSalvageSelect() {
+  const sel = $('salvItem'); const cur = sel.value;
+  sel.innerHTML = S.db.items.map(i => i.itemId).sort().map(id => '<option>' + esc(id) + '</option>').join('');
+  if (cur && [...sel.options].some(o => o.value === cur)) sel.value = cur;
+}
+function salvageText(r) { return (r.success ? 'OK' : 'Failed (' + r.status + ')') + ' · source: ' + r.source + (r.sourceRecipeId ? ' (' + r.sourceRecipeId + ')' : '') + ' · yields: ' + amounts(r.yields) + (r.success ? '' : ' · ' + r.message); }
+
+function renderValidator() {
+  const v = FC.validate(S.db);
+  const err = v.filter(i => i.severity === 2).length, warn = v.filter(i => i.severity === 1).length;
+  $('valSummary').textContent = v.length ? err + ' errors, ' + warn + ' warnings' : 'clean';
+  $('valList').innerHTML = v.length ? v.map(i => '<div class="issue ' + i.severityName + '"><b>' + i.severityName + '</b> ' + esc(i.code) + ' <span class="muted">[' + esc(i.target) + ']</span> ' + esc(i.message) + '</div>').join('') : '<div class="status">No issues found.</div>';
+}
+
+function renderAll() { renderPresets(); renderStock(); renderBlueprints(); renderStations(); renderRecipes(); renderQueue(); renderTree(); renderSalvageSelect(); renderValidator(); }
+
+function reportTick(t) { for (const id of t.completedJobIds) log('Job #' + id + ' completed'); }
+function step(sec) { reportTick(S.engine.tick(sec)); renderAll(); }
+
+$('resetBtn').onclick = () => loadPreset(S.preset);
+$('stationSel').onchange = e => { S.station = e.target.value; renderRecipes(); };
+$('tierInp').onchange = e => { S.tier = Math.max(1, parseInt(e.target.value, 10) || 1); renderRecipes(); };
+$('countInp').onchange = e => { S.count = Math.max(1, parseInt(e.target.value, 10) || 1); renderRecipes(); };
+$('stepBtn').onclick = () => step(1);
+$('speedSel').onchange = e => { S.speed = parseFloat(e.target.value); };
+$('playBtn').onclick = () => {
+  if (S.engine.paused) S.engine.resume();
+  S.playing = !S.playing; S.last = performance.now(); renderQueue();
+};
+$('stSpeedBtn').onclick = () => { const st = $('stSpeedStation').value; S.engine.setStationSpeed(st, parseFloat($('stSpeedSel').value)); log('Station speed ' + st + ' = ' + $('stSpeedSel').value + '×'); renderAll(); };
+$('treeRecipe').onchange = () => { S.tree = $('treeRecipe').value; renderTree(); };
+$('treeCount').onchange = renderTree;
+$('salvPreview').onclick = () => { $('salvOut').textContent = salvageText(S.engine.previewSalvage($('salvItem').value, parseInt($('salvCount').value, 10) || 0, parseFloat($('salvEff').value))); };
+$('salvDo').onclick = () => { const r = S.engine.salvage($('salvItem').value, parseInt($('salvCount').value, 10) || 0, parseFloat($('salvEff').value)); $('salvOut').textContent = salvageText(r); log('Salvage ' + $('salvItem').value + ': ' + (r.success ? amounts(r.yields) : r.status)); renderAll(); };
+$('jsonExport').onclick = () => { $('jsonText').value = $('jsonKind').value === 'db' ? FC.serializeDatabase(S.db, true) : FC.serializeSnapshot(S.engine.exportSnapshot(), true); $('jsonStatus').textContent = 'Exported.'; };
+$('jsonCopy').onclick = async () => { try { await navigator.clipboard.writeText($('jsonText').value); $('jsonStatus').textContent = 'Copied.'; } catch (e) { $('jsonText').select(); document.execCommand('copy'); $('jsonStatus').textContent = 'Copied.'; } };
+$('jsonImport').onclick = () => {
+  let parsed = null; try { parsed = JSON.parse($('jsonText').value); } catch (e) { parsed = null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { $('jsonStatus').textContent = 'Invalid JSON object.'; return; }
+  if ($('jsonKind').value === 'db') {
+    S.db = FC.normalizeDb(parsed); S.stock = new FC.Stockpile(S.db); S.engine = new FC.Engine(S.db, S.stock);
+    S.station = stationIds()[0] || ''; S.sel = null; S.tree = null;
+    $('jsonStatus').textContent = 'Database imported.';
+  } else { S.engine.importSnapshot(FC.normalizeSnapshot(parsed)); $('jsonStatus').textContent = 'Snapshot imported.'; }
+  renderAll();
+};
+
+function frame(now) {
+  if (S.playing && !S.engine.paused) {
+    const dt = Math.min(0.25, (now - S.last) / 1000) * S.speed;
+    S.last = now;
+    if (dt > 0) { const t = S.engine.tick(Math.round(dt * 1e6) / 1e6); reportTick(t); renderQueue(); if (t.completedJobIds.length) { renderStock(); renderRecipes(); } }
+  } else S.last = now;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+window.ForgeCraftLite = { state: S, loadPreset, renderAll, step };
+loadPreset('medieval_blacksmith');
+})();
+</script>
+<script>
+// Browser parity entry: runs the embedded parity scenario with the JS engine and returns canonical lines.
+window.ForgeCraftParityScenario = "preset medieval_blacksmith\nset iron_ore 10\nset copper_ore 17\nset coal 17\nset charcoal 14\nset oak_log 11\nset pine_log 13\nset leather 20\nset iron_ingot 4\nset copper_ingot 17\nset iron_nugget 20\nset wood_handle 15\nset iron_sword 12\nset iron_shield 6\nset iron_plate 6\nset copper_dagger 5\nstate\nvalidate\ncycles\ndbjson\ndbjson compact\nraw r_charcoal 3\ncheck r_charcoal 1 smelter 3\nrecursive r_charcoal 1\ncheck r_charcoal 2 smelter 3\nrecursive r_charcoal 2\ncheck r_charcoal 5 smelter 2\nrecursive r_charcoal 5\ncheck r_charcoal 0 smelter 1\nraw r_iron_ingot 3\ncheck r_iron_ingot 1 smelter 3\nrecursive r_iron_ingot 1\ncheck r_iron_ingot 2 anvil 3\nrecursive r_iron_ingot 2\ncheck r_iron_ingot 5 smelter 2\nrecursive r_iron_ingot 5\ncheck r_iron_ingot 0 smelter 1\nraw r_copper_ingot 1\ncheck r_copper_ingot 1 smelter 1\nrecursive r_copper_ingot 1\ncheck r_copper_ingot 2 smelter 1\nrecursive r_copper_ingot 2\ncheck r_copper_ingot 5 smelter 3\nrecursive r_copper_ingot 5\ncheck r_copper_ingot 0 smelter 1\nraw r_iron_nuggets 3\ncheck r_iron_nuggets 1 - 1\nrecursive r_iron_nuggets 1\ncheck r_iron_nuggets 2 anvil 1\nrecursive r_iron_nuggets 2\ncheck r_iron_nuggets 5 anvil 2\nrecursive r_iron_nuggets 5\ncheck r_iron_nuggets 0 anvil 1\nraw r_nuggets_to_ingot 2\ncheck r_nuggets_to_ingot 1 smelter 2\nrecursive r_nuggets_to_ingot 1\ncheck r_nuggets_to_ingot 2 smelter 1\nrecursive r_nuggets_to_ingot 2\ncheck r_nuggets_to_ingot 5 - 3\nrecursive r_nuggets_to_ingot 5\ncheck r_nuggets_to_ingot 0 smelter 1\nraw r_wood_handle 1\ncheck r_wood_handle 1 workbench 3\nrecursive r_wood_handle 1\ncheck r_wood_handle 2 anvil 1\nrecursive r_wood_handle 2\ncheck r_wood_handle 5 workbench 1\nrecursive r_wood_handle 5\ncheck r_wood_handle 0 workbench 1\nraw r_iron_sword 1\ncheck r_iron_sword 1 anvil 2\nrecursive r_iron_sword 1\ncheck r_iron_sword 2 anvil 2\nrecursive r_iron_sword 2\ncheck r_iron_sword 5 anvil 1\nrecursive r_iron_sword 5\ncheck r_iron_sword 0 anvil 1\nraw r_iron_shield 2\ncheck r_iron_shield 1 anvil 3\nrecursive r_iron_shield 1\ncheck r_iron_shield 2 anvil 1\nrecursive r_iron_shield 2\ncheck r_iron_shield 5 anvil 2\nrecursive r_iron_shield 5\ncheck r_iron_shield 0 anvil 1\nraw r_iron_plate 4\ncheck r_iron_plate 1 anvil 2\nrecursive r_iron_plate 1\ncheck r_iron_plate 2 anvil 3\nrecursive r_iron_plate 2\ncheck r_iron_plate 5 anvil 3\nrecursive r_iron_plate 5\ncheck r_iron_plate 0 anvil 1\nraw r_copper_dagger 3\ncheck r_copper_dagger 1 anvil 3\nrecursive r_copper_dagger 1\ncheck r_copper_dagger 2 anvil 3\nrecursive r_copper_dagger 2\ncheck r_copper_dagger 5 anvil 2\nrecursive r_copper_dagger 5\ncheck r_copper_dagger 0 anvil 1\npreview iron_ore 3 1\npreview iron_ore 3 0.5\npreview iron_ore 3 0.3\npreview iron_ore 2 0\npreview copper_ore 1 1\npreview copper_ore 3 0.5\npreview copper_ore 2 0.3\npreview copper_ore 3 0\npreview coal 3 1\npreview coal 2 0.5\npreview coal 3 0.3\npreview coal 2 0\npreview charcoal 1 1\npreview charcoal 2 0.5\npreview charcoal 2 0.3\npreview charcoal 2 0\npreview oak_log 3 1\npreview oak_log 3 0.5\npreview oak_log 2 0.3\npreview oak_log 1 0\npreview pine_log 1 1\npreview pine_log 2 0.5\npreview pine_log 1 0.3\npreview pine_log 2 0\npreview leather 2 1\npreview leather 2 0.5\npreview leather 2 0.3\npreview leather 1 0\npreview iron_ingot 3 1\npreview iron_ingot 3 0.5\npreview iron_ingot 2 0.3\npreview iron_ingot 3 0\npreview copper_ingot 1 1\npreview copper_ingot 1 0.5\npreview copper_ingot 2 0.3\npreview copper_ingot 1 0\npreview iron_nugget 2 1\npreview iron_nugget 1 0.5\npreview iron_nugget 2 0.3\npreview iron_nugget 3 0\npreview wood_handle 3 1\npreview wood_handle 3 0.5\npreview wood_handle 1 0.3\npreview wood_handle 3 0\npreview iron_sword 1 1\npreview iron_sword 3 0.5\npreview iron_sword 1 0.3\npreview iron_sword 3 0\npreview iron_shield 2 1\npreview iron_shield 2 0.5\npreview iron_shield 3 0.3\npreview iron_shield 3 0\npreview iron_plate 2 1\npreview iron_plate 3 0.5\npreview iron_plate 3 0.3\npreview iron_plate 3 0\npreview copper_dagger 2 1\npreview copper_dagger 1 0.5\npreview copper_dagger 1 0.3\npreview copper_dagger 1 0\nset iron_sword 11\nlock ghost\nenqueue r_wood_handle 3 workbench 2\nset iron_shield 2\nset oak_log 6\nenqueue r_charcoal 1 anvil 2\nsalvage leather 1 1\nset iron_ingot 12\nenqueue r_iron_nuggets 1 anvil 1\ncancel 13 1\ntick 2.5\ntick 7\ntick 3\nenqueue r_iron_sword 1 anvil 2\ncraft r_iron_ingot 2 smelter 3\nenqueue r_copper_ingot 3 smelter 2\nsalvage iron_nugget 2 1\nenqueue r_iron_shield 2 anvil 3\nenqueue r_iron_plate 1 smelter 3\npause\nstate\nsnapjson\nsnapjson compact\ncraft r_copper_dagger 3 anvil 3\nenqueue r_copper_dagger 2 anvil 1\nspeed smelter 2\ncraft r_copper_dagger 2 smelter 2\ntick 1.25\ncraft r_copper_ingot 1 smelter 2\nenqueue r_charcoal 3 smelter 3\ntick 1.25\ncraft r_charcoal 3 smelter 2\nsalvage coal 2 0.5\ncancel 1 1.5\nsalvage wood_handle 1 0.5\ncraft r_copper_ingot 3 smelter 1\ncancel 10 0.5\nunlock bp_plate_armor\ntick 0\ncraft r_charcoal 3 smelter 1\nset copper_ingot 9\nenqueue r_iron_plate 3 anvil 1\nenqueue r_copper_dagger 2 anvil 3\nstate\nsnapjson\nsnapjson compact\ncraft r_iron_shield 2 anvil 2\nlock ghost\ncancel 8 -1\nspeed workbench 0.5\nenqueue r_charcoal 1 smelter 3\ntick 0.5\ntick 0.5\ntick 2.5\ntick 7\npausejob 12\nstate\nset leather 9\ncraft r_wood_handle 3 workbench 1\ntick 0.5\npause\ntick 3\nstate\nset iron_shield 12\nunlock ghost\ncraft r_iron_sword 2 anvil 1\nstate\nsnapjson\nsnapjson compact\ntick 0\ncancel 12 0.5\ntick 7\ntick 12.75\ntick 0.1\ntick 1\nenqueue r_iron_nuggets 1 anvil 2\nenqueue r_iron_plate 2 anvil 2\ncraft r_iron_plate 3 anvil 3\nenqueue r_iron_sword 2 anvil 1\ncraft r_iron_sword 3 workbench 2\ncancel 13 0\nenqueue r_iron_plate 1 smelter 3\nstate\ntick 3\ntick 1\ncancel 13 -1\nstate\nenqueue r_iron_ingot 3 smelter 3\nstate\nstate\nsnapjson\nsnapjson compact\ntick 1.25\ntick 3\ncraft r_charcoal 2 smelter 3\ntick 1\nenqueue r_iron_shield 1 smelter 1\ntick 2.5\nenqueue r_iron_plate 2 anvil 2\nresume\nset copper_ore 7\npause\nstate\npause\nsalvage wood_handle 1 0.5\nenqueue r_iron_sword 2 anvil 2\nresumejob 10\nenqueue r_wood_handle 3 workbench 2\ntick 2.5\ncancel 8 -1\nenqueue r_iron_sword 2 anvil 1\ntick 1\nstate\nsnapjson\nsnapjson compact\ntick 0.5\nenqueue r_copper_ingot 2 smelter 1\ntick 0.5\nenqueue r_copper_dagger 3 anvil 2\nset charcoal 0\nspeed anvil -1\nenqueue r_copper_dagger 1 anvil 3\nset copper_ore 13\nset iron_ore 13\ncraft r_copper_ingot 2 smelter 1\nresumejob 11\nenqueue r_iron_ingot 1 smelter 2\nset copper_ore 12\ncraft r_wood_handle 2 workbench 3\ntick 12.75\nsalvage iron_plate 2 0.25\nstate\ntick 2.5\ntick 2.5\nenqueue r_iron_ingot 2 smelter 1\nstate\nsnapjson\nsnapjson compact\ntick 0\npausejob 3\ntick 0\nenqueue r_iron_shield 2 anvil 2\ncraft r_charcoal 1 smelter 2\nstate\npausejob 17\nresume\ncraft r_iron_nuggets 2 anvil 3\nsalvage charcoal 1 0.25\nsalvage copper_ore 1 1\nenqueue r_charcoal 3 smelter 2\ncraft r_iron_nuggets 2 anvil 2\nspeed smelter 0\nstate\ncancel 8 0.5\ntick 1.25\nlock ghost\nset copper_ingot 6\ntick 0.5\nstate\nsnapjson\nsnapjson compact\nsalvage copper_ingot 2 0.5\ntick 0.1\nenqueue r_iron_shield 1 anvil 1\nenqueue r_wood_handle 1 smelter 1\nenqueue r_copper_dagger 2 anvil 3\nlock ghost\nenqueue r_iron_shield 2 anvil 2\ncraft r_iron_ingot 1 smelter 1\nenqueue r_copper_dagger 1 anvil 2\nresume\ntick 1\nsalvage wood_handle 2 0.5\ncraft r_copper_ingot 1 smelter 1\ncancel 12 -1\ncraft r_wood_handle 3 workbench 1\nenqueue r_charcoal 2 smelter 1\ntick 12.75\ntick 0.1\ncancel 17 1\nset iron_plate 14\nstate\nsnapjson\nsnapjson compact\npausejob 1\nlock bp_plate_armor\ntick 2.5\nenqueue r_nuggets_to_ingot 1 smelter 1\ntick 2.5\nset wood_handle 11\nenqueue r_iron_plate 2 anvil 1\ntick 1.25\nenqueue r_copper_ingot 1 smelter 2\ncraft r_iron_shield 2 anvil 1\ncraft r_copper_dagger 1 anvil 2\nset charcoal 1\nset charcoal 1\nset copper_ore 14\npausejob 6\nstate\ncraft r_nuggets_to_ingot 3 smelter 2\ntick 0.1\nenqueue r_iron_ingot 3 smelter 2\nenqueue r_wood_handle 2 workbench 2\nstate\nsnapjson\nsnapjson compact\nenqueue r_iron_ingot 1 smelter 3\ntick 0.5\nenqueue r_iron_ingot 2 smelter 2\ncraft r_iron_nuggets 1 anvil 1\npausejob 23\nsalvage iron_nugget 2 1\nset leather 9\ntick 0\nset copper_ore 13\nenqueue r_wood_handle 1 workbench 3\nsalvage iron_nugget 2 1\nunlock ghost\ntick 1.25\nunlock ghost\nstate\nenqueue r_wood_handle 2 workbench 1\nset copper_dagger 3\nsalvage iron_ore 1 0.5\ncraft r_wood_handle 1 workbench 3\nset iron_ingot 12\nstate\nsnapjson\nsnapjson compact\nsalvage wood_handle 2 0.5\nenqueue r_copper_ingot 2 smelter 1\ntick 7\ncancel 9 0.5\nstate\nlock bp_plate_armor\ntick 2.5\ntick 0\ncancel 20 0.5\ncancel 16 1.5\nunlock ghost\ntick 1\nset leather 12\npause\nenqueue r_iron_plate 2 anvil 1\ncraft r_iron_shield 3 anvil 2\nunlock ghost\ncancel 7 0.33\nstate\ncraft r_iron_ingot 2 smelter 2\nstate\nsnapjson\nsnapjson compact\nstate\npreset survival_camp\nset stick 5\nset log 19\nset stone 8\nset flint 19\nset fiber 19\nset herb_green 8\nset herb_red 19\nset dirty_water 19\nset clean_water 5\nset cloth 18\nset torch 7\nset stone_axe 10\nset bandage 18\nset herbal_salve 18\nset rope 7\nset campfire_kit 3\nstate\nvalidate\ncycles\ndbjson\ndbjson compact\nraw r_rope 3\ncheck r_rope 1 hands 1\nrecursive r_rope 1\ncheck r_rope 2 hands 1\nrecursive r_rope 2\ncheck r_rope 5 hands 3\nrecursive r_rope 5\ncheck r_rope 0 hands 1\nraw r_torch 2\ncheck r_torch 1 hands 1\nrecursive r_torch 1\ncheck r_torch 2 hands 3\nrecursive r_torch 2\ncheck r_torch 5 hands 2\nrecursive r_torch 5\ncheck r_torch 0 hands 1\nraw r_clean_water 3\ncheck r_clean_water 1 campfire 2\nrecursive r_clean_water 1\ncheck r_clean_water 2 herbalist_table 1\nrecursive r_clean_water 2\ncheck r_clean_water 5 campfire 3\nrecursive r_clean_water 5\ncheck r_clean_water 0 campfire 1\nraw r_stone_axe 1\ncheck r_stone_axe 1 workbench 3\nrecursive r_stone_axe 1\ncheck r_stone_axe 2 workbench 2\nrecursive r_stone_axe 2\ncheck r_stone_axe 5 ghost 3\nrecursive r_stone_axe 5\ncheck r_stone_axe 0 workbench 1\nraw r_bandage 1\ncheck r_bandage 1 herbalist_table 2\nrecursive r_bandage 1\ncheck r_bandage 2 herbalist_table 2\nrecursive r_bandage 2\ncheck r_bandage 5 herbalist_table 1\nrecursive r_bandage 5\ncheck r_bandage 0 herbalist_table 1\nraw r_herbal_salve 1\ncheck r_herbal_salve 1 herbalist_table 1\nrecursive r_herbal_salve 1\ncheck r_herbal_salve 2 herbalist_table 1\nrecursive r_herbal_salve 2\ncheck r_herbal_salve 5 herbalist_table 1\nrecursive r_herbal_salve 5\ncheck r_herbal_salve 0 herbalist_table 1\nraw r_campfire_kit 4\ncheck r_campfire_kit 1 workbench 1\nrecursive r_campfire_kit 1\ncheck r_campfire_kit 2 workbench 1\nrecursive r_campfire_kit 2\ncheck r_campfire_kit 5 workbench 3\nrecursive r_campfire_kit 5\ncheck r_campfire_kit 0 workbench 1\nraw r_cloth 3\ncheck r_cloth 1 workbench 2\nrecursive r_cloth 1\ncheck r_cloth 2 workbench 3\nrecursive r_cloth 2\ncheck r_cloth 5 herbalist_table 2\nrecursive r_cloth 5\ncheck r_cloth 0 workbench 1\npreview stick 2 1\npreview stick 1 0.5\npreview stick 3 0.3\npreview stick 3 0\npreview log 1 1\npreview log 1 0.5\npreview log 3 0.3\npreview log 1 0\npreview stone 1 1\npreview stone 3 0.5\npreview stone 3 0.3\npreview stone 2 0\npreview flint 1 1\npreview flint 1 0.5\npreview flint 3 0.3\npreview flint 2 0\npreview fiber 1 1\npreview fiber 3 0.5\npreview fiber 2 0.3\npreview fiber 2 0\npreview herb_green 3 1\npreview herb_green 2 0.5\npreview herb_green 3 0.3\npreview herb_green 1 0\npreview herb_red 1 1\npreview herb_red 2 0.5\npreview herb_red 2 0.3\npreview herb_red 1 0\npreview dirty_water 2 1\npreview dirty_water 1 0.5\npreview dirty_water 2 0.3\npreview dirty_water 1 0\npreview clean_water 1 1\npreview clean_water 3 0.5\npreview clean_water 1 0.3\npreview clean_water 1 0\npreview cloth 1 1\npreview cloth 2 0.5\npreview cloth 2 0.3\npreview cloth 3 0\npreview torch 3 1\npreview torch 3 0.5\npreview torch 1 0.3\npreview torch 3 0\npreview stone_axe 3 1\npreview stone_axe 2 0.5\npreview stone_axe 1 0.3\npreview stone_axe 3 0\npreview bandage 3 1\npreview bandage 3 0.5\npreview bandage 3 0.3\npreview bandage 2 0\npreview herbal_salve 1 1\npreview herbal_salve 1 0.5\npreview herbal_salve 1 0.3\npreview herbal_salve 3 0\npreview rope 2 1\npreview rope 3 0.5\npreview rope 3 0.3\npreview rope 3 0\npreview campfire_kit 1 1\npreview campfire_kit 2 0.5\npreview campfire_kit 3 0.3\npreview campfire_kit 1 0\ncraft r_cloth 1 workbench 1\ntick 2.5\nstate\npause\ncancel 10 1.5\nenqueue r_torch 2 hands 1\nset herbal_salve 14\ncraft r_herbal_salve 1 herbalist_table 3\ntick 0.1\ncraft r_clean_water 3 campfire 3\nsalvage stone_axe 2 1\ntick 1\ntick 0.5\ncraft r_campfire_kit 3 workbench 2\nenqueue r_herbal_salve 2 herbalist_table 2\ntick 1.25\nenqueue r_campfire_kit 3 herbalist_table 1\nsalvage herb_green 2 0.5\ncraft r_herbal_salve 1 herbalist_table 3\nresumejob 20\nstate\nsnapjson\nsnapjson compact\nsalvage bandage 1 0.5\npausejob 19\nenqueue r_stone_axe 1 workbench 1\ncancel 1 -1\nsalvage stick 2 1\nenqueue r_campfire_kit 2 workbench 2\ntick 3\ncraft r_bandage 1 herbalist_table 2\ncancel 1 0\ntick 0\ntick 3\npausejob 2\ncraft r_clean_water 2 campfire 2\nenqueue r_bandage 3 herbalist_table 1\nlock bp_campfire_kit\ntick 1.25\nenqueue r_rope 2 hands 2\ntick 0.5\nenqueue r_clean_water 1 campfire 1\nsalvage rope 2 0.25\nstate\nsnapjson\nsnapjson compact\nsalvage cloth 1 0.5\ncraft r_cloth 2 workbench 1\npausejob 24\ntick 1\nresumejob 3\nenqueue r_herbal_salve 1 herbalist_table 2\ncraft r_bandage 1 herbalist_table 3\nlock bp_herbal_salve\ntick 2.5\nspeed workbench 1.5\ntick 1\nsalvage stone_axe 2 1\ncraft r_herbal_salve 3 herbalist_table 1\nresumejob 11\ntick 0.5\ncraft r_cloth 1 workbench 3\ntick 12.75\nset cloth 14\nsalvage flint 1 1\nenqueue r_campfire_kit 2 workbench 1\nstate\nsnapjson\nsnapjson compact\ncraft r_bandage 1 herbalist_table 2\ntick 0.1\ncancel 19 0\nenqueue r_clean_water 2 campfire 1\nsalvage herb_green 2 0.5\nstate\ncraft r_clean_water 2 campfire 2\nenqueue r_rope 1 hands 1\ncraft r_cloth 2 workbench 1\nset cloth 15\nenqueue r_torch 1 hands 1\ntick 2.5\nsalvage stone 2 1\ntick 0\ncancel 5 0\nunlock ghost\ntick 2.5\nenqueue r_herbal_salve 2 herbalist_table 3\nenqueue r_rope 3 hands 3\ncraft r_stone_axe 3 workbench 3\nstate\nsnapjson\nsnapjson compact\ncancel 25 0.5\nresumejob 4\ntick 0.5\nstate\ncancel 15 0.5\ntick 7\ncraft r_bandage 1 herbalist_table 1\nsalvage log 1 0.5\nstate\nsalvage fiber 2 0.5\ncraft r_herbal_salve 1 herbalist_table 2\nset cloth 8\ntick 3\ncancel 8 1.5\nenqueue r_rope 2 hands 2\nenqueue r_clean_water 1 workbench 1\nset stone_axe 2\nsalvage herb_green 1 1\ncraft r_herbal_salve 1 herbalist_table 1\nsalvage herb_red 1 0.25\nstate\nsnapjson\nsnapjson compact\ncancel 22 0.5\nset log 3\nset herb_red 1\nspeed herbalist_table 2\nstate\nlock bp_stone_axe\nenqueue r_bandage 2 herbalist_table 2\ncancel 15 0\nenqueue r_herbal_salve 3 herbalist_table 3\nenqueue r_herbal_salve 3 herbalist_table 3\nstate\ncancel 7 1\npause\ntick 1\nenqueue r_herbal_salve 2 herbalist_table 3\ntick 7\nspeed workbench 3\ntick 0.5\npausejob 17\ncraft r_herbal_salve 3 herbalist_table 2\nstate\nsnapjson\nsnapjson compact\nenqueue r_rope 3 hands 1\ncraft r_campfire_kit 1 workbench 1\ncraft r_herbal_salve 2 herbalist_table 3\ntick 0.1\npausejob 17\ncraft r_bandage 3 herbalist_table 1\nenqueue r_clean_water 1 campfire 2\ncraft r_bandage 3 herbalist_table 1\ntick 0\nset herb_red 4\nunlock bp_herbal_salve\nsalvage campfire_kit 2 0.5\nlock bp_stone_axe\nsalvage cloth 2 1\nspeed workbench 2\nresumejob 19\nenqueue r_campfire_kit 1 workbench 1\nenqueue r_clean_water 2 herbalist_table 1\ncraft r_bandage 1 campfire 1\nspeed workbench 1.5\nstate\nsnapjson\nsnapjson compact\nspeed hands 1.5\nspeed herbalist_table -1\ncraft r_rope 1 campfire 2\npause\ncraft r_herbal_salve 2 herbalist_table 2\ntick 0.1\nset torch 14\ntick 12.75\nenqueue r_stone_axe 1 workbench 3\nresume\ncraft r_rope 2 hands 1\ntick 12.75\ncraft r_cloth 3 workbench 2\ncancel 3 1.5\nenqueue r_clean_water 2 hands 1\ncraft r_campfire_kit 3 workbench 2\ncraft r_herbal_salve 1 hands 3\nsalvage log 2 0.25\ntick 12.75\nsalvage bandage 2 0.25\nstate\nsnapjson\nsnapjson compact\ncraft r_campfire_kit 2 workbench 3\nstate\ntick 2.5\nenqueue r_stone_axe 3 workbench 1\nset flint 15\ntick 0\nenqueue r_clean_water 2 campfire 1\ncancel 6 0.5\nenqueue r_herbal_salve 2 herbalist_table 1\ncraft r_clean_water 1 campfire 2\ntick 0\ntick 0.1\ncancel 18 1.5\nsalvage herbal_salve 1 1\nenqueue r_stone_axe 2 workbench 2\nspeed workbench -1\ncraft r_stone_axe 3 campfire 1\ntick 1\nset stone_axe 11\ntick 1\nstate\nsnapjson\nsnapjson compact\ntick 2.5\ncraft r_rope 3 hands 1\ncraft r_rope 1 hands 1\nenqueue r_stone_axe 2 workbench 1\ncancel 24 -1\ntick 3\nset herbal_salve 2\ncraft r_torch 2 hands 2\ncraft r_campfire_kit 3 workbench 1\nspeed campfire 1\ncraft r_herbal_salve 3 herbalist_table 3\nsalvage cloth 1 1\nenqueue r_stone_axe 3 workbench 3\ntick 1.25\ncancel 24 0.5\nstate\ncraft r_clean_water 1 campfire 3\ncancel 25 1\nenqueue r_herbal_salve 1 herbalist_table 2\nenqueue r_herbal_salve 1 herbalist_table 2\nstate\nsnapjson\nsnapjson compact\nresumejob 6\nenqueue r_bandage 3 herbalist_table 3\ntick 0.1\ncraft r_cloth 1 workbench 2\nenqueue r_herbal_salve 1 herbalist_table 3\ncraft r_torch 2 hands 1\nspeed workbench 2\ntick 0\nunlock bp_herbal_salve\nunlock bp_stone_axe\nenqueue r_cloth 1 workbench 3\nstate\nenqueue r_campfire_kit 2 workbench 3\nenqueue r_torch 2 hands 1\nstate\npausejob 7\nenqueue r_torch 1 workbench 1\nenqueue r_torch 3 campfire 1\ntick 12.75\nenqueue r_torch 2 hands 3\nstate\nsnapjson\nsnapjson compact\nstate\npreset factory_automation\nset iron_plate 3\nset copper_plate 4\nset copper_wire 10\nset iron_gear 5\nset circuit 18\nset advanced_circuit 13\nset plastic 19\nset motor 3\nset steel_mold 18\nset gear_assembly 10\nset robot_frame 16\nset scrap_a 14\nset scrap_b 19\nstate\nvalidate\ncycles\ndbjson\ndbjson compact\nraw r_copper_wire 2\ncheck r_copper_wire 1 press 2\nrecursive r_copper_wire 1\ncheck r_copper_wire 2 press 3\nrecursive r_copper_wire 2\ncheck r_copper_wire 5 press 3\nrecursive r_copper_wire 5\ncheck r_copper_wire 0 press 1\nraw r_iron_gear 1\ncheck r_iron_gear 1 press 2\nrecursive r_iron_gear 1\ncheck r_iron_gear 2 press 1\nrecursive r_iron_gear 2\ncheck r_iron_gear 5 press 2\nrecursive r_iron_gear 5\ncheck r_iron_gear 0 press 1\nraw r_circuit 2\ncheck r_circuit 1 electronics_bench 1\nrecursive r_circuit 1\ncheck r_circuit 2 electronics_bench 2\nrecursive r_circuit 2\ncheck r_circuit 5 ghost 1\nrecursive r_circuit 5\ncheck r_circuit 0 electronics_bench 1\nraw r_advanced_circuit 4\ncheck r_advanced_circuit 1 - 3\nrecursive r_advanced_circuit 1\ncheck r_advanced_circuit 2 electronics_bench 1\nrecursive r_advanced_circuit 2\ncheck r_advanced_circuit 5 electronics_bench 1\nrecursive r_advanced_circuit 5\ncheck r_advanced_circuit 0 electronics_bench 1\nraw r_motor 1\ncheck r_motor 1 assembler 1\nrecursive r_motor 1\ncheck r_motor 2 assembler 2\nrecursive r_motor 2\ncheck r_motor 5 assembler 1\nrecursive r_motor 5\ncheck r_motor 0 assembler 1\nraw r_gear_assembly 3\ncheck r_gear_assembly 1 press 2\nrecursive r_gear_assembly 1\ncheck r_gear_assembly 2 press 3\nrecursive r_gear_assembly 2\ncheck r_gear_assembly 5 assembler 3\nrecursive r_gear_assembly 5\ncheck r_gear_assembly 0 press 1\nraw r_robot_frame 2\ncheck r_robot_frame 1 assembler 1\nrecursive r_robot_frame 1\ncheck r_robot_frame 2 assembler 1\nrecursive r_robot_frame 2\ncheck r_robot_frame 5 press 1\nrecursive r_robot_frame 5\ncheck r_robot_frame 0 assembler 1\nraw r_scrap_a 2\ncheck r_scrap_a 1 assembler 3\nrecursive r_scrap_a 1\ncheck r_scrap_a 2 assembler 1\nrecursive r_scrap_a 2\ncheck r_scrap_a 5 assembler 3\nrecursive r_scrap_a 5\ncheck r_scrap_a 0 assembler 1\nraw r_scrap_b 3\ncheck r_scrap_b 1 assembler 1\nrecursive r_scrap_b 1\ncheck r_scrap_b 2 assembler 2\nrecursive r_scrap_b 2\ncheck r_scrap_b 5 assembler 1\nrecursive r_scrap_b 5\ncheck r_scrap_b 0 assembler 1\npreview iron_plate 2 1\npreview iron_plate 1 0.5\npreview iron_plate 3 0.3\npreview iron_plate 1 0\npreview copper_plate 2 1\npreview copper_plate 2 0.5\npreview copper_plate 1 0.3\npreview copper_plate 3 0\npreview copper_wire 1 1\npreview copper_wire 3 0.5\npreview copper_wire 1 0.3\npreview copper_wire 2 0\npreview iron_gear 1 1\npreview iron_gear 2 0.5\npreview iron_gear 1 0.3\npreview iron_gear 1 0\npreview circuit 2 1\npreview circuit 2 0.5\npreview circuit 1 0.3\npreview circuit 2 0\npreview advanced_circuit 1 1\npreview advanced_circuit 2 0.5\npreview advanced_circuit 2 0.3\npreview advanced_circuit 3 0\npreview plastic 3 1\npreview plastic 3 0.5\npreview plastic 3 0.3\npreview plastic 2 0\npreview motor 3 1\npreview motor 3 0.5\npreview motor 3 0.3\npreview motor 1 0\npreview steel_mold 2 1\npreview steel_mold 2 0.5\npreview steel_mold 1 0.3\npreview steel_mold 3 0\npreview gear_assembly 3 1\npreview gear_assembly 1 0.5\npreview gear_assembly 1 0.3\npreview gear_assembly 3 0\npreview robot_frame 2 1\npreview robot_frame 1 0.5\npreview robot_frame 1 0.3\npreview robot_frame 2 0\npreview scrap_a 1 1\npreview scrap_a 3 0.5\npreview scrap_a 1 0.3\npreview scrap_a 3 0\npreview scrap_b 3 1\npreview scrap_b 2 0.5\npreview scrap_b 3 0.3\npreview scrap_b 3 0\nset iron_plate 8\ncraft r_robot_frame 2 assembler 2\nspeed assembler 1\ncraft r_circuit 1 electronics_bench 1\nenqueue r_copper_wire 3 press 3\nenqueue r_scrap_a 1 assembler 2\nenqueue r_scrap_a 2 assembler 1\ncraft r_scrap_b 1 assembler 2\npause\nenqueue r_circuit 2 electronics_bench 3\ntick 0.1\npausejob 24\ntick 0.5\nstate\ncraft r_iron_gear 2 press 1\nenqueue r_gear_assembly 1 press 3\ncraft r_motor 2 assembler 3\nset iron_plate 12\nunlock ghost\ncraft r_robot_frame 1 assembler 2\nstate\nsnapjson\nsnapjson compact\ncraft r_advanced_circuit 2 electronics_bench 1\ntick 1.25\nset steel_mold 4\ncraft r_scrap_a 1 assembler 2\ncancel 19 0.33\nenqueue r_copper_wire 1 press 2\nresumejob 11\nstate\nenqueue r_circuit 2 electronics_bench 1\ncraft r_scrap_a 1 assembler 3\nenqueue r_gear_assembly 2 press 2\nenqueue r_scrap_b 3 assembler 2\ncraft r_scrap_b 1 assembler 2\nenqueue r_copper_wire 1 press 2\npause\nstate\ntick 12.75\ntick 0.1\ncraft r_copper_wire 1 press 1\nenqueue r_advanced_circuit 3 press 1\nstate\nsnapjson\nsnapjson compact\nstate\ntick 2.5\ncraft r_iron_gear 2 press 2\nenqueue r_robot_frame 1 assembler 3\ntick 12.75\nenqueue r_copper_wire 3 press 2\nsalvage circuit 2 0.25\ncraft r_motor 3 press 2\nenqueue r_advanced_circuit 2 assembler 2\ncancel 5 1\nset circuit 7\nset robot_frame 12\nenqueue r_scrap_a 3 assembler 1\nresume\ntick 2.5\ncraft r_copper_wire 2 press 2\nenqueue r_robot_frame 1 assembler 3\ntick 0.5\ncancel 25 1\nstate\nstate\nsnapjson\nsnapjson compact\nenqueue r_motor 1 assembler 1\ncancel 14 0.33\nenqueue r_circuit 1 press 2\nenqueue r_gear_assembly 3 press 3\nenqueue r_iron_gear 3 press 2\npausejob 17\nsalvage circuit 1 0.25\nset copper_wire 12\ncraft r_scrap_b 3 assembler 1\ntick 0.5\nenqueue r_copper_wire 2 press 3\npausejob 4\nstate\nenqueue r_circuit 1 electronics_bench 1\nenqueue r_robot_frame 3 assembler 2\ncancel 16 0.5\nsalvage circuit 2 0.5\nset copper_wire 9\nstate\nenqueue r_scrap_b 3 assembler 3\nstate\nsnapjson\nsnapjson compact\ntick 1.25\nenqueue r_scrap_a 1 assembler 2\ncraft r_gear_assembly 2 press 1\nenqueue r_iron_gear 3 press 2\npausejob 1\ncraft r_scrap_a 1 assembler 1\nresume\nenqueue r_robot_frame 1 assembler 3\ntick 7\nsalvage advanced_circuit 1 1\ncancel 3 1.5\nenqueue r_scrap_a 3 electronics_bench 3\ncraft r_motor 2 assembler 1\nspeed press 0\nspeed press -1\nstate\nsalvage advanced_circuit 2 0.5\ncraft r_copper_wire 2 press 3\ntick 7\ntick 0.1\nstate\nsnapjson\nsnapjson compact\ncraft r_iron_gear 1 press 2\ncraft r_copper_wire 1 press 3\ntick 7\ntick 12.75\nset gear_assembly 11\ncancel 2 0\nenqueue r_advanced_circuit 3 electronics_bench 2\nenqueue r_robot_frame 3 assembler 1\npausejob 11\nenqueue r_copper_wire 3 press 3\nenqueue r_scrap_b 3 assembler 3\nenqueue r_scrap_a 3 electronics_bench 2\nresumejob 4\ncraft r_gear_assembly 1 press 1\nset copper_wire 8\nstate\nenqueue r_copper_wire 2 press 1\nlock bp_robot_frame\nsalvage steel_mold 2 0.5\nenqueue r_motor 2 assembler 3\nstate\nsnapjson\nsnapjson compact\ntick 1\ncancel 21 0.5\ncancel 4 1\ntick 1.25\ntick 1.25\nset iron_gear 2\nenqueue r_copper_wire 2 press 2\ncraft r_scrap_a 1 assembler 3\ntick 1\nsalvage advanced_circuit 1 1\nspeed electronics_bench 1.5\ncraft r_advanced_circuit 2 electronics_bench 1\ntick 1.25\npausejob 17\ncraft r_copper_wire 1 press 1\ntick 1\ncraft r_robot_frame 2 assembler 2\ntick 0.1\ncancel 13 0\nstate\nstate\nsnapjson\nsnapjson compact\ncancel 1 1.5\nenqueue r_gear_assembly 2 press 2\ntick 0.1\ntick 3\nenqueue r_iron_gear 2 press 2\nresume\nenqueue r_motor 2 assembler 3\nresumejob 3\nenqueue r_iron_gear 3 press 1\nenqueue r_motor 2 assembler 1\nenqueue r_copper_wire 3 press 3\nlock bp_robot_frame\nset iron_gear 12\nspeed press 0\ncraft r_gear_assembly 2 press 3\ntick 1.25\nset copper_wire 12\nenqueue r_motor 2 assembler 3\nlock bp_robot_frame\ncancel 7 0.5\nstate\nsnapjson\nsnapjson compact\nenqueue r_robot_frame 3 assembler 2\nstate\ncraft r_advanced_circuit 2 electronics_bench 1\nspeed assembler -1\nstate\nstate\nset robot_frame 3\ncraft r_circuit 3 electronics_bench 3\ntick 0.5\nenqueue r_scrap_a 1 electronics_bench 3\npausejob 14\nset iron_plate 4\nstate\ncraft r_circuit 3 electronics_bench 2\ntick 1\nenqueue r_copper_wire 1 press 3\npause\ncancel 15 1\ntick 0.1\ntick 0.5\nstate\nsnapjson\nsnapjson compact\ntick 2.5\ncraft r_robot_frame 1 assembler 3\ncraft r_robot_frame 3 electronics_bench 1\nsalvage scrap_a 2 1\ntick 0.5\nenqueue r_robot_frame 1 assembler 3\nenqueue r_iron_gear 1 press 1\nenqueue r_motor 2 assembler 3\nsalvage iron_plate 1 0.5\nset iron_plate 8\nset iron_gear 14\nunlock bp_robot_frame\nstate\ntick 7\nenqueue r_scrap_a 2 press 1\ncraft r_motor 2 assembler 3\ncancel 23 1.5\nunlock bp_robot_frame\ntick 0.1\ncraft r_copper_wire 2 press 1\nstate\nsnapjson\nsnapjson compact\npausejob 4\ncancel 7 0\nenqueue r_scrap_b 1 assembler 2\ntick 1\nenqueue r_iron_gear 1 press 3\ncraft r_scrap_b 1 assembler 1\ncraft r_iron_gear 3 press 2\ntick 1.25\nsalvage iron_plate 1 0.5\nenqueue r_advanced_circuit 1 electronics_bench 2\ntick 7\nresumejob 23\ncraft r_advanced_circuit 3 electronics_bench 1\ntick 2.5\nstate\nenqueue r_advanced_circuit 3 assembler 2\ncraft r_motor 1 assembler 2\ncancel 4 0.33\ntick 3\nenqueue r_robot_frame 1 assembler 3\nstate\nsnapjson\nsnapjson compact\nstate\ndb {\"databaseId\":\"custom\",\"items\":[{\"itemId\":\"w1\",\"baseValue\":2,\"tags\":[\"wood\"]},{\"itemId\":\"w2\",\"baseValue\":2,\"tags\":[\"wood\"]},{\"itemId\":\"o\",\"stackLimit\":3},{\"itemId\":\"c\"}],\"stations\":[{\"stationId\":\"s\",\"maxTier\":2}],\"recipes\":[{\"recipeId\":\"rw\",\"stationId\":\"s\",\"consumptionOrder\":\"HighestStackFirst\",\"ingredients\":[{\"tag\":\"wood\",\"quantity\":3}],\"outputs\":[{\"itemId\":\"o\",\"quantity\":2}],\"durationSeconds\":1.5},{\"recipeId\":\"rp\",\"stationId\":\"s\",\"consumptionOrder\":\"PreferredItemsFirst\",\"ingredients\":[{\"itemId\":\"any:wood\",\"quantity\":2}],\"outputs\":[{\"itemId\":\"c\",\"quantity\":1}]}],\"preferredItems\":[\"w2\"]}\nset w1 4\nset w2 4\ncheck rw 2 s 1\nenqueue rw 2 s 1\ntick 1\nstate\ntick 2\nstate\ncraft rp 1 s 1\nstate\nvalidate\nsalvage o 1 1\npreview c 2 0.7\ndb {bad\nimportsnap [1]\n# capacity-limited custom database\ndb {\"databaseId\":\"cap\",\"items\":[{\"itemId\":\"a\"},{\"itemId\":\"o\",\"stackLimit\":3},{\"itemId\":\"p\",\"stackLimit\":2},{\"itemId\":\"gift\"},{\"itemId\":\"mold\"}],\"stations\":[{\"stationId\":\"s\",\"maxTier\":1},{\"stationId\":\"t\",\"maxTier\":1}],\"recipes\":[{\"recipeId\":\"mk\",\"stationId\":\"s\",\"durationSeconds\":5,\"ingredients\":[{\"itemId\":\"a\",\"quantity\":2}],\"outputs\":[{\"itemId\":\"o\",\"quantity\":2}]},{\"recipeId\":\"mkp\",\"stationId\":\"s\",\"durationSeconds\":2,\"ingredients\":[{\"itemId\":\"a\",\"quantity\":1}],\"outputs\":[{\"itemId\":\"p\",\"quantity\":1},{\"itemId\":\"o\",\"quantity\":1,\"isByproduct\":true}]},{\"recipeId\":\"ft\",\"stationId\":\"t\",\"durationSeconds\":3,\"ingredients\":[{\"itemId\":\"a\",\"quantity\":1}],\"outputs\":[{\"itemId\":\"p\",\"quantity\":1}]},{\"recipeId\":\"free\",\"stationId\":\"s\",\"outputs\":[{\"itemId\":\"gift\",\"quantity\":1}]}]}\nset a 20\nset o 2\ncheck free 1 s 1\ncheck free 5 s 1\nvalidate\ncraft free 3 s 1\nenqueue mk 1 s 1\nenqueue mkp 1 s 1\nenqueue ft 1 t 1\ntick 5\nstate\ntick 10\nstate\nsnapjson compact\nset o 1\ntick 0\nstate\ntick 3\nstate\nset p 2\nenqueue mkp 1 s 1\ntick 2\nstate\ncancel 4 1\nset p 0\ncancel 4 1\nstate\nset o 3\nenqueue mk 1 s 1\ntick 5\nstate\nset o 0\ntick 0\nstate\ndb {\"databaseId\":\"cap2\",\"items\":[{\"itemId\":\"a\",\"stackLimit\":12},{\"itemId\":\"o\"}],\"stations\":[{\"stationId\":\"s\",\"maxTier\":1}],\"recipes\":[{\"recipeId\":\"mk\",\"stationId\":\"s\",\"durationSeconds\":5,\"ingredients\":[{\"itemId\":\"a\",\"quantity\":2}],\"outputs\":[{\"itemId\":\"o\",\"quantity\":1}]}]}\nset a 13\nenqueue mk 1 s 1\nstate\ncancel 1 1\nstate\ncancel 1 0.5\nstate\nset a 13\ncancel 1 1\nstate\n";
+window.ForgeCraftParity = function () {
+  const FC = window.ForgeCraft, P = window.ForgeCraftPresets;
+  const N = v => { let r = Math.round(v * 1e6) / 1e6; if (r === 0) r = 0; return String(r); };
+  const A = l => l.map(a => a.itemId + '=' + a.quantity).join(',');
+  const M = l => l.map(a => a.key + '=' + a.quantity).join(',');
+  const SEV = ['Info', 'Warning', 'Error'];
+  const out = []; let db = null, stock = null, e = null;
+  for (let raw of window.ForgeCraftParityScenario.split('\n')) {
+    const line = raw.trim(); if (!line || line.startsWith('#')) continue;
+    const t = line.split(' '); const op = t[0]; let o = null; const st = s => s === '-' ? '' : s;
+    const pj = s => { try { return JSON.parse(s); } catch (x) { return null; } };
+    const isObj = x => x && typeof x === 'object' && !Array.isArray(x);
+    switch (op) {
+      case 'preset': { const p = P[t[1]] || P.medieval_blacksmith; db = FC.normalizeDb(p.db); stock = new FC.Stockpile(db); for (const [id, n] of p.stock) stock.setCount(id, n); e = new FC.Engine(db, stock); o = 'preset ' + db.databaseId; break; }
+      case 'db': { const d = pj(line.substring(3)); if (!isObj(d)) { o = 'db invalid'; break; } db = FC.normalizeDb(d); stock = new FC.Stockpile(db); e = new FC.Engine(db, stock); o = 'db loaded'; break; }
+      case 'set': stock.setCount(t[1], parseInt(t[2], 10)); o = 'set ' + t[1] + '=' + stock.getCount(t[1]); break;
+      case 'check': { const c = e.canCraft(t[1], parseInt(t[2], 10), st(t[3]), parseInt(t[4], 10));
+        o = 'check ' + t[1] + ' x' + t[2] + ' -> ' + c.status + ' can=' + (c.canCraft ? 1 : 0) + ' max=' + c.maxCraftable + ' miss=[' + c.missingIngredients.map(m => m.key + ':' + m.available + '/' + m.required).join(',') + '] cat=[' + c.missingCatalysts.map(m => m.itemId + ':' + m.available + '/' + m.required).join(',') + '] plan=[' + A(c.plannedConsumption) + ']'; break; }
+      case 'craft': { const c = e.craftInstant(t[1], parseInt(t[2], 10), st(t[3]), parseInt(t[4], 10)); o = 'craft ' + t[1] + ' x' + t[2] + ' -> ' + (c.success ? 1 : 0) + ' ' + c.check.status + ' consumed=[' + A(c.consumed) + '] produced=[' + A(c.produced) + ']'; break; }
+      case 'enqueue': { const c = e.enqueueCraft(t[1], parseInt(t[2], 10), st(t[3]), parseInt(t[4], 10)); o = 'enqueue ' + t[1] + ' x' + t[2] + ' -> ' + (c.success ? 1 : 0) + ' ' + c.check.status + ' job=' + (c.job ? c.job.jobId : 0) + ' imm=' + (c.completedImmediately ? 1 : 0) + ' reserved=[' + (c.job ? A(c.job.reserved) : '') + ']'; break; }
+      case 'tick': { const r = e.tick(parseFloat(t[1])); o = 'tick ' + N(parseFloat(t[1])) + ' -> completed=[' + r.completedJobIds.join(',') + '] produced=[' + A(r.produced) + '] inventoryFull=[' + r.inventoryFullJobIds.join(',') + ']'; break; }
+      case 'cancel': { const r = e.cancelQueuedJob(parseInt(t[1], 10), parseFloat(t[2])); o = 'cancel ' + t[1] + ' @' + N(parseFloat(t[2])) + ' -> ' + (r.success ? 1 : 0) + ' refunded=[' + A(r.refunded) + '] full=' + (r.inventoryFull ? 1 : 0); break; }
+      case 'pause': e.pause(); o = 'pause'; break;
+      case 'resume': e.resume(); o = 'resume'; break;
+      case 'pausejob': o = 'pausejob ' + t[1] + ' -> ' + (e.pauseJob(parseInt(t[1], 10)) ? 1 : 0); break;
+      case 'resumejob': o = 'resumejob ' + t[1] + ' -> ' + (e.resumeJob(parseInt(t[1], 10)) ? 1 : 0); break;
+      case 'speed': e.setStationSpeed(t[1], parseFloat(t[2])); o = 'speed ' + t[1] + '=' + N(e.getStationSpeed(t[1])); break;
+      case 'unlock': o = 'unlock ' + t[1] + ' -> ' + (e.unlockBlueprint(t[1]) ? 1 : 0); break;
+      case 'lock': o = 'lock ' + t[1] + ' -> ' + (e.lockBlueprint(t[1]) ? 1 : 0); break;
+      case 'salvage': case 'preview': { const r = op === 'salvage' ? e.salvage(t[1], parseInt(t[2], 10), parseFloat(t[3])) : e.previewSalvage(t[1], parseInt(t[2], 10), parseFloat(t[3]));
+        o = op + ' ' + t[1] + ' x' + t[2] + ' @' + N(parseFloat(t[3])) + ' -> ' + (r.success ? 1 : 0) + ' ' + r.status + ' src=' + r.source + (r.sourceRecipeId.length ? '(' + r.sourceRecipeId + ')' : '') + ' yields=[' + A(r.yields) + ']'; break; }
+      case 'raw': { const r = new FC.Graph(db).computeRawMaterials(t[1], parseInt(t[2], 10)); o = 'raw ' + t[1] + ' x' + t[2] + ' -> ' + (r.success ? 1 : 0) + ' mats=[' + M(r.rawMaterials) + '] crafts=[' + A(r.crafts) + '] time=' + N(r.totalCraftSeconds) + ' cycles=[' + r.cycles.map(c => c.join('>')).join(',') + ']'; break; }
+      case 'cycles': { const r = new FC.Graph(db).detectCycles(); o = 'cycles -> [' + r.cycles.map(c => c.join('>')).join(',') + ']'; break; }
+      case 'recursive': { const r = new FC.Graph(db).checkRecursiveCraftability(t[1], parseInt(t[2], 10), stock.toSortedList(), e.getUnlockedBlueprints()); o = 'recursive ' + t[1] + ' x' + t[2] + ' -> ' + (r.canCraft ? 1 : 0) + ' miss=[' + M(r.missing) + '] planned=[' + A(r.plannedCrafts) + '] locked=[' + r.lockedBlueprints.join(',') + '] cyc=' + (r.hasCycles ? 1 : 0); break; }
+      case 'validate': { const v = FC.validate(db); out.push('validate -> ' + v.length); for (const i of v) out.push('  ' + SEV[i.severity] + '|' + i.code + '|' + i.target + '|' + i.message); continue; }
+      case 'dbjson': out.push('dbjson'); out.push(FC.serializeDatabase(db, !(t.length > 1 && t[1] === 'compact'))); continue;
+      case 'snapjson': out.push('snapjson'); out.push(FC.serializeSnapshot(e.exportSnapshot(), !(t.length > 1 && t[1] === 'compact'))); continue;
+      case 'importsnap': { const s = pj(line.substring(11)); if (!isObj(s)) { o = 'importsnap invalid'; break; } e.importSnapshot(FC.normalizeSnapshot(s)); o = 'importsnap ok'; break; }
+      case 'importdb': { const d = pj(line.substring(9)); if (!isObj(d)) { o = 'importdb invalid'; break; } db = FC.normalizeDb(d); stock = new FC.Stockpile(db); e = new FC.Engine(db, stock); o = 'importdb ok'; break; }
+      case 'state': { const q = e.getQueue().map(j => '#' + j.jobId + ':' + j.stationId + ':' + j.recipeId + 'x' + j.count + ':' + N(j.remainingSeconds) + '/' + N(j.totalSeconds) + (j.paused ? ':P' : '') + (j.awaitingDelivery ? ':F' : ''));
+        o = 'state stock=[' + A(e.getStockpile()) + '] queue=[' + q.join(',') + '] bp=[' + e.getUnlockedBlueprints().join(',') + '] paused=' + (e.paused ? 1 : 0) + ' next=' + e.nextJobId; break; }
+      default: o = 'unknown op ' + op;
+    }
+    out.push(o);
+  }
+  return out.join('\n') + '\n';
+};
+
+</script>
+</body>
+</html>
