@@ -1,4 +1,229 @@
-[... earlier output omitted: 226 lines, 12527 characters dropped from the start ...]
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ForgeCraft Pro Lite — Crafting, Recipe, Queue & Salvage Playground</title>
+<meta name="description" content="Interactive browser playground for ForgeCraft Pro: multi-station recipes, tag-wildcard ingredients, timed crafting queues, blueprint unlocks, salvage and raw-material rollups.">
+<style>
+:root{--bg:#14110e;--panel:#1c1814;--panel2:#231e19;--line:#3a3128;--line2:#4a3f33;--text:#ece4d8;--muted:#a89a88;--copper:#c8824a;--copper2:#e0a066;--ok:#7fae6a;--bad:#c9604e;--warn:#d2a23c;--blue:#7d9bb8}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 "Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+a{color:var(--copper2)}
+header{display:flex;align-items:center;gap:18px;padding:12px 20px;border-bottom:1px solid var(--line);background:#181410;position:sticky;top:0;z-index:5}
+.logo{font-weight:700;font-size:18px;letter-spacing:.2px}
+.logo b{color:var(--copper)}
+.logo small{color:var(--muted);font-weight:400;margin-left:8px;font-size:12px}
+.presets{display:flex;border:1px solid var(--line2);border-radius:6px;overflow:hidden}
+.presets button{border:0;border-right:1px solid var(--line2);border-radius:0;background:transparent}
+.presets button:last-child{border-right:0}
+.presets button.on{background:#3a2a1c;color:#f3d3b0}
+.links{margin-left:auto;display:flex;gap:10px;font-size:13px}
+.links a{text-decoration:none;border:1px solid var(--line2);padding:5px 10px;border-radius:5px;color:var(--text)}
+.links a.primary{background:var(--copper);border-color:var(--copper);color:#1a120b;font-weight:600}
+main{display:grid;grid-template-columns:270px minmax(0,1fr) 330px;gap:14px;padding:14px 20px 30px;max-width:1600px;margin:0 auto}
+section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin-bottom:14px}
+h2{font-size:13px;margin:0 0 10px;color:#d8c8b4;font-weight:600;text-transform:uppercase;letter-spacing:.8px;display:flex;justify-content:space-between;align-items:center}
+h2 span{font-weight:400;text-transform:none;letter-spacing:0;color:var(--muted);font-size:12px}
+button,select,input,textarea{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--line2);border-radius:5px;padding:4px 9px}
+button{cursor:pointer}
+button:hover{border-color:var(--copper)}
+button.sm{padding:2px 7px;font-size:12px}
+button.primary{background:#4a3322;border-color:#7a5436}
+input[type=number]{width:58px;padding:3px 5px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{padding:3px 4px;text-align:left;border-bottom:1px solid #2a241e}
+th{color:var(--muted);font-weight:500;font-size:12px}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.muted{color:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
+.recipe{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:8px;background:#1a1612;cursor:pointer}
+.recipe.sel{border-color:var(--copper);background:#211a14}
+.recipe .row{display:flex;align-items:center;gap:8px}
+.recipe .name{font-weight:600}
+.badge{font-size:11.5px;padding:1px 7px;border-radius:10px;border:1px solid;white-space:nowrap}
+.b-ok{color:#b8d8a6;border-color:#4d6b3f;background:#1f2a1a}
+.b-bad{color:#e7a99c;border-color:#6e3a30;background:#2a1b18}
+.b-lock{color:#e6c77a;border-color:#6e5a2a;background:#2a2416}
+.b-max{color:#c9d6e2;border-color:#41566a;background:#1a222a;margin-left:auto}
+.recipe .detail{color:var(--muted);font-size:12.5px;margin-top:3px}
+.recipe .acts{display:flex;gap:6px;margin-top:6px;align-items:center;flex-wrap:wrap}
+.tag{display:inline-block;border-bottom:1px dotted var(--copper2);color:#e9c39c}
+.controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.job{display:grid;grid-template-columns:34px 1fr 110px auto;gap:8px;align-items:center;padding:5px 0;border-bottom:1px solid #2a241e;font-size:13px}
+.bar{height:8px;background:#2c251e;border-radius:4px;overflow:hidden;margin-top:3px}
+.bar i{display:block;height:100%;background:var(--copper)}
+.bar.paused i{background:#6b6258}
+.tree{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;white-space:pre;overflow:auto;background:#15120f;border:1px solid #2a241e;border-radius:5px;padding:8px;max-height:340px}
+.tree .raw{color:#b8d8a6}.tree .cyc{color:#e7a99c}.tree .rid{color:#e0a066}
+textarea{width:100%;min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;background:#15120f}
+.issue{font-size:12.5px;padding:3px 0;border-bottom:1px solid #2a241e}
+.issue.Error{color:#e7a99c}.issue.Warning{color:#e6c77a}
+.log{font-size:12.5px;max-height:170px;overflow:auto;color:#cdbfae}
+.log div{padding:1px 0;border-bottom:1px solid #221d18}
+.status{font-size:12.5px;color:var(--muted)}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media (max-width:1150px){main{grid-template-columns:1fr}.cols{grid-template-columns:1fr}}
+footer{padding:10px 20px 24px;color:var(--muted);font-size:12.5px;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">Forge<b>Craft</b> Pro <small>Lite playground</small></div>
+  <div class="presets" id="presets"></div>
+  <button id="resetBtn" title="Reload preset stock, blueprints and queue">Reset</button>
+  <div class="links">
+    <a class="primary" href="https://wuyoung.gumroad.com/l/forgecraft-pro" target="_blank" rel="noopener">Full version on Gumroad · $7.99</a>
+    <a href="https://assetstore.unity.com/" target="_blank" rel="noopener">Unity Asset Store · $9.99</a>
+  </div>
+</header>
+<main>
+  <div>
+    <section>
+      <h2>Stockpile <span id="stockCount"></span></h2>
+      <table id="stockTable"></table>
+    </section>
+    <section>
+      <h2>Blueprints</h2>
+      <div id="bpList"></div>
+    </section>
+    <section>
+      <h2>Stations</h2>
+      <div class="controls">
+        <label>Station <select id="stationSel"></select></label>
+        <label>Tier <input type="number" id="tierInp" min="1" value="1"></label>
+        <label>Count <input type="number" id="countInp" min="1" value="1"></label>
+      </div>
+      <table id="stationTable"></table>
+    </section>
+  </div>
+
+  <div>
+    <section>
+      <h2>Recipes <span>checked at the selected station and tier</span></h2>
+      <div id="recipeList"></div>
+    </section>
+    <section>
+      <h2>Crafting queue <span id="queueState"></span></h2>
+      <div class="controls">
+        <button id="playBtn" class="primary">Play</button>
+        <button id="stepBtn">Step 1 s</button>
+        <label>Speed <select id="speedSel"><option>0.5</option><option selected>1</option><option>2</option><option>4</option></select>×</label>
+        <label>Station speed <select id="stSpeedStation"></select> <select id="stSpeedSel"><option>0.5</option><option selected>1</option><option>1.5</option><option>2</option><option>3</option></select> <button id="stSpeedBtn" class="sm">Apply</button></label>
+        <label>Cancel refund <input type="number" id="refundInp" min="0" max="1" step="0.05" value="1"></label>
+      </div>
+      <div id="queueList"></div>
+    </section>
+    <div class="cols">
+      <section>
+        <h2>Raw-material tree</h2>
+        <div class="controls"><select id="treeRecipe"></select> <label>Count <input type="number" id="treeCount" min="1" value="1"></label></div>
+        <div class="tree" id="treeView"></div>
+        <div id="treeSummary" class="status" style="margin-top:6px"></div>
+      </section>
+      <section>
+        <h2>Salvage tester</h2>
+        <div class="controls"><select id="salvItem"></select> <label>Count <input type="number" id="salvCount" min="1" value="1"></label></div>
+        <div class="controls"><label>Efficiency <input type="number" id="salvEff" min="0" step="0.05" value="1"></label> <button id="salvPreview">Preview</button> <button id="salvDo" class="primary">Salvage</button></div>
+        <div id="salvOut" class="mono"></div>
+        <p class="status">Yield = floor(base × count × efficiency); a positive yield that floors to 0 returns 1 when "minimum one" is on. Items without a salvage table use the recipe fallback.</p>
+      </section>
+    </div>
+  </div>
+
+  <div>
+    <section>
+      <h2>Validator <span id="valSummary"></span></h2>
+      <div id="valList"></div>
+    </section>
+    <section>
+      <h2>JSON</h2>
+      <div class="controls">
+        <select id="jsonKind"><option value="db">Database</option><option value="snap">Runtime snapshot</option></select>
+        <button id="jsonExport">Export</button><button id="jsonCopy">Copy</button><button id="jsonImport">Import</button>
+      </div>
+      <textarea id="jsonText" spellcheck="false"></textarea>
+      <div id="jsonStatus" class="status"></div>
+    </section>
+    <section>
+      <h2>Activity</h2>
+      <div class="log" id="log"></div>
+    </section>
+  </div>
+</main>
+<footer>ForgeCraft Pro Lite runs the same deterministic crafting rules as the Unity package. The full package adds the Unity Editor Studio window, ScriptableObject assets, a playable demo scene controller and source.</footer>
+
+<script>
+// ForgeCraft Pro Lite — JavaScript port of the C# ForgeCraft Pro runtime (deterministic, parity-tested).
+(function (root) {
+'use strict';
+const ORD = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const R6 = v => { if (!isFinite(v)) return 0; const r = Math.round(v * 1e6) / 1e6; return r === 0 ? 0 : r; };
+const EPS = 1e-9;
+const clone = o => JSON.parse(JSON.stringify(o));
+
+// ---------------------------------------------------------------- JSON writer (fixed key order, invariant numbers)
+function fmtNum(v) {
+  if (!isFinite(v)) v = 0;
+  const r = Math.round(v * 1e6) / 1e6;
+  if (Math.abs(r - Math.trunc(r)) < 1e-9 && Math.abs(r) < 1e15) return String(Math.trunc(r));
+  let s = r.toFixed(6);
+  s = s.replace(/0+$/, '').replace(/\.$/, '');
+  return s;
+}
+function esc(s) {
+  s = s == null ? '' : String(s);
+  let o = '"';
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (ch === '"') o += '\\"';
+    else if (ch === '\\') o += '\\\\';
+    else if (ch === '\b') o += '\\b';
+    else if (ch === '\f') o += '\\f';
+    else if (ch === '\n') o += '\\n';
+    else if (ch === '\r') o += '\\r';
+    else if (ch === '\t') o += '\\t';
+    else if (c < 0x20) o += '\\u' + c.toString(16).padStart(4, '0');
+    else o += ch;
+  }
+  return o + '"';
+}
+class W {
+  constructor(pretty) { this.p = pretty; this.out = ''; this.stack = []; this.arr = []; this.pv = false; this.ind = 0; }
+  indent() { return '  '.repeat(this.ind); }
+  before() {
+    if (this.pv) { this.pv = false; return; }
+    if (this.arr.length && this.arr[this.arr.length - 1]) {
+      if (this.stack[this.stack.length - 1]) this.out += ','; else this.stack[this.stack.length - 1] = true;
+      if (this.p) this.out += '\n' + this.indent();
+    }
+  }
+  beginObject() { this.before(); this.out += '{'; this.stack.push(false); this.arr.push(false); this.ind++; }
+  endObject() { const h = this.stack.pop(); this.arr.pop(); this.ind--; if (this.p && h) this.out += '\n' + this.indent(); this.out += '}'; }
+  beginArray() { this.before(); this.out += '['; this.stack.push(false); this.arr.push(true); this.ind++; }
+  endArray() { const h = this.stack.pop(); this.arr.pop(); this.ind--; if (this.p && h) this.out += '\n' + this.indent(); this.out += ']'; }
+  propName(n) {
+    if (this.stack.length) { if (this.stack[this.stack.length - 1]) this.out += ','; else this.stack[this.stack.length - 1] = true; }
+    if (this.p) this.out += '\n' + this.indent();
+    this.out += esc(n) + (this.p ? ': ' : ':');
+    this.pv = true;
+  }
+  propString(n, v) { this.propName(n); this.before(); this.out += esc(v); }
+  propInt(n, v) { this.propName(n); this.before(); this.out += String(Math.trunc(v)); }
+  propDouble(n, v) { this.propName(n); this.before(); this.out += fmtNum(v); }
+  propBool(n, v) { this.propName(n); this.before(); this.out += v ? 'true' : 'false'; }
+  valueString(v) { this.before(); this.out += esc(v); }
+  toString() { return this.out; }
+}
+
+// ---------------------------------------------------------------- model helpers
+const ORDER_NAMES = ['LowestValueFirst', 'HighestStackFirst', 'PreferredItemsFirst'];
+function orderFromAny(v) {
+  if (typeof v === 'number') return v >= 0 && v <= 2 ? Math.round(v) : 0;
+  if (typeof v === 'string') { const i = ORDER_NAMES.findIndex(n => n.toLowerCase() === v.toLowerCase()); return i < 0 ? 0 : i; }
+  return 0;
+}
+const isTag = ing => !!ing.tag;
 const ingKey = ing => ing.tag ? 'tag:' + ing.tag : (ing.itemId || '');
 function normalizeDb(db) {
   db = db || {};
@@ -701,7 +926,7 @@ root.ForgeCraftPresets = {
 'use strict';
 const FC = window.ForgeCraft;
 const $ = id => document.getElementById(id);
-const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&','<':'<','>':'>','"':'"'}[c]));
 const fmt = v => String(Math.round(v * 1000) / 1000);
 const S = { preset: 'medieval_blacksmith', db: null, stock: null, engine: null, station: '', tier: 1, count: 1, sel: null, playing: false, speed: 1, last: 0, tree: null };
 
