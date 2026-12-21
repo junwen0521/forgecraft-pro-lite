@@ -926,7 +926,7 @@ root.ForgeCraftPresets = {
 'use strict';
 const FC = window.ForgeCraft;
 const $ = id => document.getElementById(id);
-const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&amp;amp;quot;'}[c]));
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&#34;'}[c]));
 const fmt = v => String(Math.round(v * 1000) / 1000);
 const S = { preset: 'medieval_blacksmith', db: null, stock: null, engine: null, station: '', tier: 1, count: 1, sel: null, playing: false, speed: 1, last: 0, tree: null };
 
